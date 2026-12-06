@@ -1,3 +1,5 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -12,6 +14,7 @@ pub struct UserResponse {
     pub name: String,
     pub role: String,
     pub is_active: bool,
+    pub totp_enabled: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -24,6 +27,7 @@ impl From<UserRow> for UserResponse {
             name: r.name,
             role: r.role,
             is_active: r.is_active != 0,
+            totp_enabled: r.totp_enabled != 0,
             created_at: r.created_at,
             updated_at: r.updated_at,
         }
@@ -120,6 +124,11 @@ pub struct WalletResponse {
     pub low_pool_warning: bool,
     pub counts: WalletCountsDto,
     pub addresses: Vec<WalletAddressDto>,
+    pub hot_wallet_initialized: bool,
+    pub hot_wallet_backed_up: bool,
+    pub hot_wallet_next_receive_index: Option<u32>,
+    pub hot_wallet_next_change_index: Option<u32>,
+    pub hot_wallet_address_count: i64,
 }
 
 impl WalletResponse {
@@ -127,6 +136,8 @@ impl WalletResponse {
         store: &StoreRow,
         counts: &AddressPoolCounts,
         addresses: Vec<StoreAddressRow>,
+        hot_wallet: Option<&StoreHotWalletRow>,
+        hot_wallet_address_count: i64,
     ) -> Self {
         let low_pool_warning =
             store.wallet_mode == "address_pool" && counts.available <= store.low_pool_threshold;
@@ -142,6 +153,11 @@ impl WalletResponse {
                 retired: counts.retired,
             },
             addresses: addresses.into_iter().map(WalletAddressDto::from).collect(),
+            hot_wallet_initialized: hot_wallet.is_some(),
+            hot_wallet_backed_up: hot_wallet.map(|w| w.mnemonic_backed_up != 0).unwrap_or(false),
+            hot_wallet_next_receive_index: hot_wallet.map(|w| w.next_receive_index.max(0) as u32),
+            hot_wallet_next_change_index: hot_wallet.map(|w| w.next_change_index.max(0) as u32),
+            hot_wallet_address_count,
         }
     }
 }
@@ -549,4 +565,198 @@ pub struct StoreStatsResponse {
     pub pool: PoolHealthDto,
     pub webhooks: WebhookHealthDto,
     pub recent_invoices: Vec<InvoiceResponse>,
+}
+
+/// Format a signed grain delta as a canonical decimal XSL string (e.g. -150_000_000 -> "-1.5").
+pub fn format_signed_grains_as_xsl(grains: i64) -> String {
+    if grains < 0 {
+        format!("-{}", format_grains_as_xsl(grains.unsigned_abs()))
+    } else {
+        format_grains_as_xsl(grains as u64)
+    }
+}
+
+// ============================================================================
+// TOTP 2FA DTOs (Architecture Section 11.3)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TotpStatusResponse {
+    pub totp_enabled: bool,
+    pub totp_enabled_at: Option<String>,
+    pub remaining_recovery_codes: i64,
+    pub has_pending_setup: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TotpSetupResponse {
+    pub secret_base32: String,
+    pub otpauth_uri: String,
+    pub issuer: String,
+    pub account: String,
+    pub digits: u32,
+    pub period_secs: u64,
+}
+
+impl fmt::Debug for TotpSetupResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TotpSetupResponse")
+            .field("secret_base32", &"[REDACTED]")
+            .field("otpauth_uri", &"[REDACTED]")
+            .field("issuer", &self.issuer)
+            .field("account", &self.account)
+            .field("digits", &self.digits)
+            .field("period_secs", &self.period_secs)
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TotpEnableResponse {
+    pub totp_enabled: bool,
+    pub recovery_codes: Vec<String>,
+}
+
+impl fmt::Debug for TotpEnableResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TotpEnableResponse")
+            .field("totp_enabled", &self.totp_enabled)
+            .field("recovery_codes", &"[REDACTED]")
+            .finish()
+    }
+}
+
+// ============================================================================
+// Hot Wallet & Send/Receive DTOs (Architecture Section 11.4)
+// ============================================================================
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct HotWalletCreateResponse {
+    pub mnemonic: String,
+    pub first_address: String,
+    pub addr_hash: String,
+    pub wallet_mode: String,
+    pub mnemonic_backed_up: bool,
+}
+
+impl fmt::Debug for HotWalletCreateResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HotWalletCreateResponse")
+            .field("mnemonic", &"[REDACTED]")
+            .field("first_address", &self.first_address)
+            .field("addr_hash", &self.addr_hash)
+            .field("wallet_mode", &self.wallet_mode)
+            .field("mnemonic_backed_up", &self.mnemonic_backed_up)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HotWalletImportResponse {
+    pub first_address: String,
+    pub discovered_receive_count: usize,
+    pub discovered_change_count: usize,
+    pub wallet_mode: String,
+    pub mnemonic_backed_up: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalletBalanceResponse {
+    pub wallet_mode: String,
+    pub can_send: bool,
+    pub confirmed_spendable_grains: u64,
+    pub confirmed_spendable_xsl: String,
+    pub immature_grains: u64,
+    pub immature_xsl: String,
+    pub unconfirmed_incoming_grains: u64,
+    pub unconfirmed_incoming_xsl: String,
+    pub pending_outgoing_grains: u64,
+    pub pending_outgoing_xsl: String,
+    pub total_grains: u64,
+    pub total_xsl: String,
+    pub utxo_count: usize,
+    pub spendable_utxo_count: usize,
+    pub recommended_fee_per_byte: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalletReceiveAddressDto {
+    pub id: String,
+    pub hd_index: Option<u32>,
+    pub address: String,
+    pub addr_hash: String,
+    pub label: Option<String>,
+    pub assigned_invoice_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalletReceiveResponse {
+    pub wallet_mode: String,
+    pub current_address: Option<String>,
+    pub current_addr_hash: Option<String>,
+    pub payment_uri: Option<String>,
+    pub can_generate: bool,
+    pub addresses: Vec<WalletReceiveAddressDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeneratedReceiveAddressResponse {
+    pub id: String,
+    pub hd_index: u32,
+    pub address: String,
+    pub addr_hash: String,
+    pub label: Option<String>,
+    pub payment_uri: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalletTransactionItemDto {
+    pub txid: String,
+    pub direction: String,
+    pub amount_grains: i64,
+    pub amount_xsl: String,
+    pub fee_grains: u64,
+    pub fee_xsl: String,
+    pub block_height: Option<u64>,
+    pub timestamp: Option<u64>,
+    pub confirmations: u64,
+    pub coinbase: bool,
+    pub status: String,
+    pub recipient_address: Option<String>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalletTransactionsResponse {
+    pub items: Vec<WalletTransactionItemDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalletFeeEstimateResponse {
+    pub tx_bytes: usize,
+    pub fee_grains: u64,
+    pub fee_xsl: String,
+    pub fee_rate_grains_per_byte: u64,
+    pub input_count: usize,
+    pub has_change: bool,
+    pub change_grains: u64,
+    pub change_xsl: String,
+    pub max_sendable_grains: u64,
+    pub max_sendable_xsl: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalletSendResponse {
+    pub txid: String,
+    pub recipient_address: String,
+    pub amount_grains: u64,
+    pub amount_xsl: String,
+    pub fee_grains: u64,
+    pub fee_xsl: String,
+    pub change_grains: u64,
+    pub change_xsl: String,
+    pub tx_bytes: usize,
+    pub fast_fluff: bool,
 }

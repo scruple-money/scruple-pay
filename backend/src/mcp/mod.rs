@@ -246,6 +246,8 @@ async fn tool_create_invoice(
         state.scruple.as_ref(),
         &state.event_bus,
         &state.webhooks,
+        &state.config.master_key,
+        &state.store_locks,
         &state.config.public_url,
         &api_key.row.store_id,
         input,
@@ -325,6 +327,12 @@ async fn tool_get_node_and_wallet_status(
         .await?
         .ok_or_else(|| AppError::not_found("STORE_NOT_FOUND", "Store not found"))?;
     let counts = repo::get_address_pool_counts(&state.db, &store.id).await?;
+    let hot_wallet = repo::get_store_hot_wallet(&state.db, &store.id).await?;
+    let hot_wallet_address_count = if hot_wallet.is_some() {
+        repo::count_hot_wallet_addresses(&state.db, &store.id).await?
+    } else {
+        0
+    };
     let low_pool_warning =
         store.wallet_mode == "address_pool" && counts.available <= store.low_pool_threshold;
     Ok(json!({
@@ -337,7 +345,10 @@ async fn tool_get_node_and_wallet_status(
             "low_pool_warning": low_pool_warning,
             "available_addresses": counts.available,
             "assigned_addresses": counts.assigned,
-            "retired_addresses": counts.retired
+            "retired_addresses": counts.retired,
+            "hot_wallet_initialized": hot_wallet.is_some(),
+            "hot_wallet_backed_up": hot_wallet.as_ref().map(|w| w.mnemonic_backed_up != 0).unwrap_or(false),
+            "hot_wallet_address_count": hot_wallet_address_count
         }
     }))
 }
@@ -484,7 +495,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "get_node_and_wallet_status",
-            "description": "Get live Scruple node sync/height/network/txindex/dsproof status and store watch-only wallet pool counts.",
+            "description": "Get live Scruple node sync/height/network/txindex/dsproof status and store wallet status (address_pool, static_address, or hot_wallet metadata; read-only).",
             "inputSchema": {
                 "type": "object",
                 "properties": {},

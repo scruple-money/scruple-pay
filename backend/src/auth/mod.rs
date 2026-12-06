@@ -5,3 +5,4 @@ pub mod crypto;
 pub mod rate_limit;
 pub mod scopes;
 pub mod session;
+pub mod totp;

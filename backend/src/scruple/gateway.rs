@@ -13,10 +13,14 @@ use crate::error::{AppError, AppResult};
 use crate::scruple::rpc::{normalize_rpc_url, ScrupleRpcClient};
 use crate::traits::ScrupleGateway;
 use crate::types::{
-    AddressHistoryItem, AddressHistoryOutput, DoubleSpendProof, MempoolStats,
-    NodeConnectionConfig, NodeStatus, NodeUtxo, ScrupleNetwork, SubmitTxResult, DUST_FLOOR_GRAINS,
-    GRAINS_PER_XSL,
+    AddressHistoryItem, AddressHistoryOutput, DoubleSpendProof, MempoolStats, NodeConnectionConfig,
+    NodeStatus, NodeUtxo, Outpoint, ScrupleNetwork, SubmitTxResult, DUST_FLOOR_GRAINS,
+    GRAINS_PER_XSL, MAX_TX_SIZE_BYTES, MIN_RELAY_FEE_PER_BYTE,
 };
+
+/// Mempool size threshold (200 KB) above which `mempool_fee_rate` switches from
+/// `MIN_RELAY_FEE_PER_BYTE` to the 75th-percentile mempool fee rate.
+const MEMPOOL_CONGESTION_THRESHOLD_BYTES: usize = 200_000;
 
 /// Maximum number of address hashes accepted per Scruple `seen_addresses` / `address_history` call
 /// (`MAX_ADDR_HASH_FILTER` in upstream `scruple/src/rpc.rs`).
@@ -73,6 +77,109 @@ struct WireAddressHistoryEntry {
     coinbase: bool,
     #[serde(default)]
     wallet_outputs: Vec<WireHistoryOutput>,
+}
+
+/// Deserialize a 32-byte Scruple hash from either its upstream wire JSON byte array (`[u8; 32]`)
+/// or a 64-char hex string into canonical lowercase 64-char hex.
+fn deserialize_hash32_to_hex<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Hash32Visitor;
+
+    impl<'de> serde::de::Visitor<'de> for Hash32Visitor {
+        type Value = String;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a 32-byte JSON integer array or a 64-character hex string")
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            let trimmed = v.trim();
+            if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(E::custom(format!(
+                    "expected 64-character hex hash, got length {}",
+                    trimmed.len()
+                )));
+            }
+            Ok(trimmed.to_ascii_lowercase())
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut arr = [0u8; 32];
+            for (i, slot) in arr.iter_mut().enumerate() {
+                *slot = seq
+                    .next_element::<u8>()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(i, &self))?;
+            }
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(serde::de::Error::custom(
+                    "expected exactly 32 bytes in hash array, found trailing elements",
+                ));
+            }
+            Ok(hex::encode(arr))
+        }
+    }
+
+    deserializer.deserialize_any(Hash32Visitor)
+}
+
+#[derive(Debug, Deserialize)]
+struct WireUtxoOutput {
+    addr_version: u8,
+    #[serde(deserialize_with = "deserialize_hash32_to_hex")]
+    addr_hash: String,
+    amount: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireUtxoBody {
+    #[serde(deserialize_with = "deserialize_hash32_to_hex")]
+    txid: String,
+    output: WireUtxoOutput,
+    is_coinbase: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireSpendableUtxo {
+    outpoint: Outpoint,
+    utxo: WireUtxoBody,
+    mature: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireMempoolTx {
+    #[serde(default)]
+    fee: u64,
+    #[serde(default)]
+    bytes: usize,
+    #[serde(default)]
+    fee_per_byte: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireMempoolResponse {
+    #[serde(default)]
+    count: usize,
+    #[serde(default)]
+    bytes: usize,
+    #[serde(default)]
+    txs: Vec<WireMempoolTx>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireSubmitTxResponse {
+    txid: String,
+    fee: u64,
+    bytes: usize,
+    #[serde(default)]
+    fast_fluff: bool,
 }
 
 struct GatewayInner {
@@ -355,25 +462,115 @@ impl ScrupleGateway for RpcScrupleGateway {
             .collect())
     }
 
-    async fn utxos(&self, _addr_hashes: &[String]) -> AppResult<Vec<NodeUtxo>> {
-        Err(AppError::service_unavailable(
-            "NOT_IMPLEMENTED",
-            "ScrupleGateway::utxos is scheduled for Phase B (scruple-tx)",
-        ))
+    async fn utxos(&self, addr_hashes: &[String]) -> AppResult<Vec<NodeUtxo>> {
+        let unique = normalize_and_dedup_addr_hashes(addr_hashes)?;
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let (client, _) = self.snapshot().await;
+        let mut seen_ops: HashSet<Outpoint> = HashSet::new();
+        let mut out: Vec<NodeUtxo> = Vec::new();
+
+        for chunk in unique.chunks(MAX_ADDR_HASH_FILTER) {
+            let batch: Vec<WireSpendableUtxo> = client
+                .call("utxos", json!({ "addr_hashes": chunk }))
+                .await?;
+            for entry in batch {
+                if seen_ops.insert(entry.outpoint) {
+                    out.push(NodeUtxo {
+                        outpoint: entry.outpoint,
+                        txid: entry.utxo.txid,
+                        addr_version: entry.utxo.output.addr_version,
+                        addr_hash: entry.utxo.output.addr_hash,
+                        amount: entry.utxo.output.amount,
+                        is_coinbase: entry.utxo.is_coinbase,
+                        mature: entry.mature,
+                    });
+                }
+            }
+        }
+
+        out.sort_by_key(|u| u.outpoint);
+        Ok(out)
     }
 
     async fn mempool_fee_rate(&self) -> AppResult<MempoolStats> {
-        Err(AppError::service_unavailable(
-            "NOT_IMPLEMENTED",
-            "ScrupleGateway::mempool_fee_rate is scheduled for Phase B (scruple-tx)",
-        ))
+        let (client, _) = self.snapshot().await;
+        let resp: WireMempoolResponse = client.call("mempool", json!({})).await?;
+
+        let min_fee_per_byte = MIN_RELAY_FEE_PER_BYTE;
+        let recommended_fee_per_byte =
+            if resp.bytes <= MEMPOOL_CONGESTION_THRESHOLD_BYTES || resp.txs.is_empty() {
+                min_fee_per_byte
+            } else {
+                let mut rates: Vec<f64> = resp
+                    .txs
+                    .iter()
+                    .filter_map(|tx| {
+                        let rate = tx
+                            .fee_per_byte
+                            .filter(|r| r.is_finite() && *r >= 0.0)
+                            .unwrap_or_else(|| (tx.fee as f64) / (tx.bytes.max(1) as f64));
+                        rate.is_finite().then_some(rate)
+                    })
+                    .collect();
+                if rates.is_empty() {
+                    min_fee_per_byte
+                } else {
+                    rates.sort_by(f64::total_cmp);
+                    let p75_idx = (rates.len() * 3).saturating_sub(1) / 4;
+                    let p75 = rates[p75_idx.min(rates.len() - 1)];
+                    (p75.ceil() as u64).max(min_fee_per_byte)
+                }
+            };
+
+        Ok(MempoolStats {
+            tx_count: resp.count,
+            total_bytes: resp.bytes,
+            min_fee_per_byte,
+            recommended_fee_per_byte,
+        })
     }
 
-    async fn submit_tx(&self, _tx_hex: &str, _fast_fluff: bool) -> AppResult<SubmitTxResult> {
-        Err(AppError::service_unavailable(
-            "NOT_IMPLEMENTED",
-            "ScrupleGateway::submit_tx is scheduled for Phase B (scruple-tx)",
-        ))
+    async fn submit_tx(&self, tx_hex: &str, fast_fluff: bool) -> AppResult<SubmitTxResult> {
+        let trimmed = tx_hex.trim();
+        if trimmed.is_empty()
+            || !trimmed.len().is_multiple_of(2)
+            || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(AppError::bad_request(
+                "INVALID_TX_HEX",
+                "transaction hex must be a non-empty even-length hexadecimal string",
+            ));
+        }
+        if trimmed.len() > MAX_TX_SIZE_BYTES * 2 {
+            return Err(AppError::bad_request(
+                "INVALID_TX_HEX",
+                format!(
+                    "transaction hex exceeds MAX_TX_SIZE_BYTES ({MAX_TX_SIZE_BYTES} bytes)"
+                ),
+            ));
+        }
+
+        let normalized = trimmed.to_ascii_lowercase();
+        let (client, _) = self.snapshot().await;
+        let resp: WireSubmitTxResponse = client
+            .call(
+                "submit_tx",
+                json!({
+                    "tx_hex": normalized,
+                    "fast_fluff": fast_fluff,
+                }),
+            )
+            .await?;
+
+        Ok(SubmitTxResult {
+            txid: resp.txid.trim().to_ascii_lowercase(),
+            fee: resp.fee,
+            bytes: resp.bytes,
+            fast_fluff: resp.fast_fluff,
+        })
     }
 }
 
@@ -939,5 +1136,375 @@ mod tests {
             rotated_ok,
             "gateway failed to auto-reload rotated .cookie after real scruple node restart"
         );
+    }
+
+    #[tokio::test]
+    async fn utxos_deserializes_byte_arrays_chunks_over_1000_and_sorts() {
+        let cookie = "ffff4444ffff4444ffff4444ffff4444ffff4444ffff4444ffff4444ffff4444";
+        let chunk_sizes = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let chunk_sizes_clone = Arc::clone(&chunk_sizes);
+
+        let (url, handle) = spawn_mock_scruple_rpc(
+            cookie,
+            Arc::new(move |method, params| {
+                assert_eq!(method, "utxos");
+                let hashes = params["addr_hashes"].as_array().unwrap();
+                assert!(hashes.len() <= MAX_ADDR_HASH_FILTER);
+                chunk_sizes_clone.lock().unwrap().push(hashes.len());
+
+                let first_hex = hashes[0].as_str().unwrap();
+                let first_bytes: Vec<u8> = hex::decode(first_hex).unwrap();
+                let txid_bytes: Vec<u8> = vec![if hashes.len() == 1_000 { 0xab } else { 0xcd }; 32];
+                let height = if hashes.len() == 1_000 { 12u64 } else { 3u64 };
+
+                // Upstream Scruple v0.0.2 serializes txid and addr_hash as JSON [u8; 32] arrays!
+                json!({
+                    "ok": true,
+                    "result": [{
+                        "outpoint": { "height": height, "tx_index": 0, "out_index": 0 },
+                        "utxo": {
+                            "txid": txid_bytes,
+                            "output": {
+                                "addr_version": 1,
+                                "addr_hash": first_bytes,
+                                "amount": 100_000_000u64
+                            },
+                            "is_coinbase": true
+                        },
+                        "mature": height == 3
+                    }]
+                })
+            }),
+        )
+        .await;
+
+        let gw = RpcScrupleGateway::new(NodeConnectionConfig {
+            mode: NodeMode::External,
+            rpc_url: url,
+            cookie_path: None,
+            rpc_token: Some(cookie.to_string()),
+            network: ScrupleNetwork::Devnet,
+        });
+
+        // Empty input makes 0 RPC calls.
+        assert!(gw.utxos(&[]).await.unwrap().is_empty());
+        assert!(chunk_sizes.lock().unwrap().is_empty());
+
+        // 1,250 unique hashes -> 2 chunks (1000, 250).
+        let hashes: Vec<String> = (0..1_250).map(make_hash).collect();
+        let utxos = gw.utxos(&hashes).await.unwrap();
+        assert_eq!(*chunk_sizes.lock().unwrap(), vec![1_000, 250]);
+        assert_eq!(utxos.len(), 2);
+
+        // Sorted ascending by Outpoint (height 3 first, height 12 second).
+        assert_eq!(utxos[0].outpoint.height, 3);
+        assert_eq!(utxos[0].txid, hex::encode([0xcd; 32]));
+        assert_eq!(utxos[0].addr_hash, make_hash(1_000));
+        assert_eq!(utxos[0].addr_version, 1);
+        assert_eq!(utxos[0].amount, GRAINS_PER_XSL);
+        assert!(utxos[0].is_coinbase);
+        assert!(utxos[0].mature);
+
+        assert_eq!(utxos[1].outpoint.height, 12);
+        assert_eq!(utxos[1].txid, hex::encode([0xab; 32]));
+        assert_eq!(utxos[1].addr_hash, make_hash(0));
+        assert!(!utxos[1].mature);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mempool_fee_rate_and_submit_tx_rpc_mapping() {
+        let cookie = "1234567812345678123456781234567812345678123456781234567812345678";
+        let mempool_mode = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mempool_mode_clone = Arc::clone(&mempool_mode);
+
+        let (url, handle) = spawn_mock_scruple_rpc(
+            cookie,
+            Arc::new(move |method, params| match method.as_str() {
+                "mempool" => {
+                    let mode = mempool_mode_clone.load(std::sync::atomic::Ordering::SeqCst);
+                    if mode == 0 {
+                        // Uncongested mempool (<= 200 KB) -> recommended = MIN_RELAY_FEE_PER_BYTE (1)
+                        json!({
+                            "ok": true,
+                            "result": {
+                                "count": 2,
+                                "bytes": 1_200,
+                                "txs": [
+                                    { "txid": make_hash(1), "fee": 6_000, "bytes": 600, "fee_per_byte": 10.0, "inputs": 1, "outputs": 2 },
+                                    { "txid": make_hash(2), "fee": 12_000, "bytes": 600, "fee_per_byte": 20.0, "inputs": 1, "outputs": 2 }
+                                ]
+                            }
+                        })
+                    } else {
+                        // Congested mempool (> 200 KB) -> 75th percentile ceil([1.2, 2.0, 4.1, 9.0]) = ceil(4.1) = 5
+                        json!({
+                            "ok": true,
+                            "result": {
+                                "count": 4,
+                                "bytes": 350_000,
+                                "txs": [
+                                    { "txid": make_hash(1), "fee": 1_200, "bytes": 1_000, "fee_per_byte": 1.2, "inputs": 1, "outputs": 2 },
+                                    { "txid": make_hash(2), "fee": 9_000, "bytes": 1_000, "fee_per_byte": 9.0, "inputs": 1, "outputs": 2 },
+                                    { "txid": make_hash(3), "fee": 2_000, "bytes": 1_000, "fee_per_byte": 2.0, "inputs": 1, "outputs": 2 },
+                                    { "txid": make_hash(4), "fee": 4_100, "bytes": 1_000, "fee_per_byte": 4.1, "inputs": 1, "outputs": 2 }
+                                ]
+                            }
+                        })
+                    }
+                }
+                "submit_tx" => {
+                    let tx_hex = params["tx_hex"].as_str().unwrap();
+                    let fast_fluff = params["fast_fluff"].as_bool().unwrap();
+                    assert_eq!(tx_hex, "deadbeef");
+                    json!({
+                        "ok": true,
+                        "result": {
+                            "txid": make_hash(777).to_ascii_uppercase(),
+                            "fee": 350,
+                            "bytes": 350,
+                            "fast_fluff": fast_fluff
+                        }
+                    })
+                }
+                other => panic!("unexpected RPC method {other}"),
+            }),
+        )
+        .await;
+
+        let gw = RpcScrupleGateway::new(NodeConnectionConfig {
+            mode: NodeMode::External,
+            rpc_url: url,
+            cookie_path: None,
+            rpc_token: Some(cookie.to_string()),
+            network: ScrupleNetwork::Devnet,
+        });
+
+        let stats_low = gw.mempool_fee_rate().await.unwrap();
+        assert_eq!(stats_low.tx_count, 2);
+        assert_eq!(stats_low.total_bytes, 1_200);
+        assert_eq!(stats_low.min_fee_per_byte, MIN_RELAY_FEE_PER_BYTE);
+        assert_eq!(stats_low.recommended_fee_per_byte, MIN_RELAY_FEE_PER_BYTE);
+
+        mempool_mode.store(1, std::sync::atomic::Ordering::SeqCst);
+        let stats_high = gw.mempool_fee_rate().await.unwrap();
+        assert_eq!(stats_high.tx_count, 4);
+        assert_eq!(stats_high.total_bytes, 350_000);
+        assert_eq!(stats_high.min_fee_per_byte, MIN_RELAY_FEE_PER_BYTE);
+        assert_eq!(stats_high.recommended_fee_per_byte, 5);
+
+        // Invalid hex is rejected client-side before hitting the node.
+        assert!(gw.submit_tx("", false).await.is_err());
+        assert!(gw.submit_tx("abc", false).await.is_err());
+        assert!(gw.submit_tx("zzzz", false).await.is_err());
+
+        let submitted = gw.submit_tx("  DEADBEEF ", true).await.unwrap();
+        assert_eq!(submitted.txid, make_hash(777));
+        assert_eq!(submitted.fee, 350);
+        assert_eq!(submitted.bytes, 350);
+        assert!(submitted.fast_fluff);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local /home/barry/Projects/scruple/target/release/scruple binary"]
+    async fn live_devnet_hot_wallet_end_to_end_spend() {
+        use crate::scruple::hd::{derive_address, generate_mnemonic_wallet};
+        use crate::scruple::tx::{build_and_sign_spend, estimate_spend_fee, TxBuildRequest};
+        use crate::types::ADDR_VERSION_V1;
+        use std::path::Path;
+        use std::process::{Command, Stdio};
+
+        let bin = Path::new("/home/barry/Projects/scruple/target/release/scruple");
+        assert!(bin.exists(), "scruple binary not found at {}", bin.display());
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let cookie_path = data_dir.path().join(".cookie");
+
+        let rpc_port = {
+            let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            sock.local_addr().unwrap().port()
+        };
+        let rpc_bind = format!("127.0.0.1:{rpc_port}");
+        let rpc_url = format!("http://{rpc_bind}");
+
+        let node = ChildGuard(
+            Command::new(bin)
+                .args([
+                    "node",
+                    "--network",
+                    "devnet",
+                    "--data-dir",
+                    data_dir.path().to_str().unwrap(),
+                    "--no-listen",
+                    "--no-dns-seeds",
+                    "--txindex",
+                    "--rpc",
+                    &rpc_bind,
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("failed to spawn scruple devnet node"),
+        );
+
+        let gw = RpcScrupleGateway::new(NodeConnectionConfig {
+            mode: NodeMode::Embedded,
+            rpc_url,
+            cookie_path: Some(cookie_path.clone()),
+            rpc_token: None,
+            network: ScrupleNetwork::Devnet,
+        });
+
+        let mut ready = false;
+        for _ in 0..50 {
+            if cookie_path.exists() && gw.get_node_status().await.connected {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(ready, "devnet scruple node failed to start");
+
+        // 1. Create hot HD wallet + recipient HD wallet.
+        let sender = generate_mnemonic_wallet().expect("create sender HD wallet");
+        let recv0 = derive_address(&sender.master_seed, 0, ScrupleNetwork::Devnet);
+        let chg1 = derive_address(&sender.master_seed, 1, ScrupleNetwork::Devnet);
+        assert!(!recv0.is_change);
+        assert!(chg1.is_change);
+
+        let recipient_wallet = generate_mnemonic_wallet().expect("create recipient wallet");
+        let recipient = derive_address(&recipient_wallet.master_seed, 0, ScrupleNetwork::Devnet);
+        let miner_sink = derive_address(&recipient_wallet.master_seed, 2, ScrupleNetwork::Devnet);
+
+        // 2. Mine 3 blocks to recv0 (devnet maturity = 2 -> heights 1 & 2 mature, height 3 immature).
+        let rpc_client = gw.snapshot().await.0;
+        let mine_res: serde_json::Value = rpc_client
+            .call(
+                "mine",
+                json!({
+                    "address": recv0.address,
+                    "blocks": 3,
+                    "threads": 2
+                }),
+            )
+            .await
+            .expect("mine 3 devnet blocks");
+        assert_eq!(mine_res["mined"].as_array().unwrap().len(), 3);
+
+        // 3. Query utxos RPC -> 3 UTXOs (2 mature, 1 immature).
+        let utxos = gw
+            .utxos(std::slice::from_ref(&recv0.addr_hash_hex))
+            .await
+            .expect("utxos RPC");
+        assert_eq!(utxos.len(), 3);
+        let mature_count = utxos.iter().filter(|u| u.mature).count();
+        let immature_count = utxos.iter().filter(|u| !u.mature).count();
+        assert_eq!(mature_count, 2);
+        assert_eq!(immature_count, 1);
+        for u in &utxos {
+            assert_eq!(u.addr_hash, recv0.addr_hash_hex);
+            assert_eq!(u.amount, GRAINS_PER_XSL);
+            assert_eq!(u.txid.len(), 64);
+        }
+
+        // 4. Query mempool_fee_rate (empty mempool -> 1 grain/byte).
+        let mem_before = gw.mempool_fee_rate().await.expect("mempool_fee_rate");
+        assert_eq!(mem_before.tx_count, 0);
+        assert_eq!(mem_before.recommended_fee_per_byte, MIN_RELAY_FEE_PER_BYTE);
+
+        // 5. Build & sign a 1.25 XSL spend (consumes both mature 1 XSL UTXOs -> change to odd index 1).
+        let send_amount = 125_000_000u64;
+        let est = estimate_spend_fee(
+            &utxos,
+            ADDR_VERSION_V1,
+            send_amount,
+            mem_before.recommended_fee_per_byte,
+        )
+        .expect("estimate spend fee");
+        assert_eq!(est.input_count, 2);
+        assert!(est.has_change);
+        assert_eq!(send_amount + est.fee_grains + est.change_grains, 2 * GRAINS_PER_XSL);
+
+        let recip_hash: [u8; 32] = hex::decode(&recipient.addr_hash_hex)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let chg1_hash: [u8; 32] = hex::decode(&chg1.addr_hash_hex)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let mut hd_indices = HashMap::new();
+        hd_indices.insert(recv0.addr_hash_hex.clone(), 0);
+
+        let req = TxBuildRequest {
+            spendable_utxos: utxos,
+            utxo_hd_indices: hd_indices,
+            recipient_version: ADDR_VERSION_V1,
+            recipient_addr_hash: recip_hash,
+            amount_grains: send_amount,
+            fee_rate_grains_per_byte: mem_before.recommended_fee_per_byte,
+            explicit_fee_grains: None,
+            change_addr_hash: chg1_hash,
+        };
+        let built = build_and_sign_spend(&sender.master_seed, &req).expect("build & sign spend");
+        assert!(built.used_change_output);
+        assert_eq!(built.tx_bytes, est.tx_bytes);
+        assert_eq!(built.fee_grains, est.fee_grains);
+        assert_eq!(built.change_grains, est.change_grains);
+
+        // 6. Broadcast via submit_tx!
+        let submitted = gw
+            .submit_tx(&built.tx_hex, true)
+            .await
+            .expect("submit_tx to real scruple devnet node");
+        assert_eq!(submitted.txid, built.txid);
+        assert_eq!(submitted.fee, built.fee_grains);
+        assert_eq!(submitted.bytes, built.tx_bytes);
+        assert!(submitted.fast_fluff);
+
+        let mem_after = gw.mempool_fee_rate().await.expect("mempool after submit");
+        assert_eq!(mem_after.tx_count, 1);
+        assert_eq!(mem_after.total_bytes, built.tx_bytes);
+
+        // 7. Mine 1 confirmation block to an unrelated address.
+        let confirm_res: serde_json::Value = rpc_client
+            .call(
+                "mine",
+                json!({
+                    "address": miner_sink.address,
+                    "blocks": 1,
+                    "threads": 2
+                }),
+            )
+            .await
+            .expect("mine confirmation block");
+        assert_eq!(confirm_res["mined"].as_array().unwrap().len(), 1);
+
+        // 8. Verify recipient received exact send_amount AND change arrived at odd index 1!
+        let recip_utxos = gw
+            .utxos(std::slice::from_ref(&recipient.addr_hash_hex))
+            .await
+            .expect("recipient utxos");
+        assert_eq!(recip_utxos.len(), 1);
+        assert_eq!(recip_utxos[0].txid, built.txid);
+        assert_eq!(recip_utxos[0].amount, send_amount);
+        assert!(recip_utxos[0].mature);
+        assert!(!recip_utxos[0].is_coinbase);
+
+        let chg_utxos = gw
+            .utxos(std::slice::from_ref(&chg1.addr_hash_hex))
+            .await
+            .expect("change utxos");
+        assert_eq!(chg_utxos.len(), 1);
+        assert_eq!(chg_utxos[0].txid, built.txid);
+        assert_eq!(chg_utxos[0].amount, built.change_grains);
+        assert!(chg_utxos[0].mature);
+        assert!(!chg_utxos[0].is_coinbase);
+
+        // Clean shutdown of devnet node (and data_dir cleans up on drop).
+        drop(node);
     }
 }

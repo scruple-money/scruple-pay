@@ -1,6 +1,6 @@
 export type ScrupleNetwork = 'mainnet' | 'testnet' | 'devnet';
 export type NodeMode = 'embedded' | 'external';
-export type WalletMode = 'address_pool' | 'static_address';
+export type WalletMode = 'address_pool' | 'static_address' | 'hot_wallet';
 export type InvoiceStatus = 'new' | 'processing' | 'settled' | 'expired' | 'invalid';
 export type GlobalRole = 'admin' | 'user';
 export type StoreRole = 'owner' | 'manager' | 'viewer';
@@ -45,6 +45,7 @@ export interface User {
   name: string;
   role: GlobalRole;
   is_active: boolean;
+  totp_enabled?: boolean;
   created_at: string;
   updated_at?: string;
 }
@@ -53,6 +54,57 @@ export interface AuthSessionResponse {
   user: User;
   csrf_token: string;
   store?: Store;
+}
+
+export interface LoginChallengeResponse {
+  requires_2fa: true;
+  challenge_token: string;
+  expires_in_secs: number;
+}
+
+export interface LoginDirectResponse {
+  requires_2fa?: false;
+  user: User;
+  csrf_token: string;
+  store?: Store;
+}
+
+export type LoginResponse = LoginChallengeResponse | LoginDirectResponse;
+
+export interface Login2faResponse {
+  user: User;
+  csrf_token: string;
+  used_recovery_code: boolean;
+  remaining_recovery_codes: number;
+}
+
+export interface TwoFactorStatus {
+  totp_enabled: boolean;
+  totp_enabled_at: string | null;
+  remaining_recovery_codes: number;
+  has_pending_setup: boolean;
+}
+
+export interface TwoFactorSetupResponse {
+  secret_base32: string;
+  otpauth_uri: string;
+  issuer: string;
+  account: string;
+  digits: number;
+  period_secs: number;
+}
+
+export interface TwoFactorEnableResponse {
+  totp_enabled: boolean;
+  recovery_codes: string[];
+}
+
+export interface TwoFactorDisableResponse {
+  totp_enabled: boolean;
+}
+
+export interface RegenerateRecoveryCodesResponse {
+  recovery_codes: string[];
 }
 
 export interface Store {
@@ -188,6 +240,137 @@ export interface WalletSummary {
     retired: number;
   };
   addresses: StoreAddress[];
+  hot_wallet_initialized: boolean;
+  hot_wallet_backed_up: boolean;
+  hot_wallet_next_receive_index: number | null;
+  hot_wallet_next_change_index: number | null;
+  hot_wallet_address_count: number;
+}
+
+export interface HotWalletCreateResponse {
+  mnemonic: string;
+  first_address: string;
+  addr_hash: string;
+  wallet_mode: WalletMode;
+  mnemonic_backed_up: boolean;
+}
+
+export interface HotWalletImportResponse {
+  first_address: string;
+  discovered_receive_count: number;
+  discovered_change_count: number;
+  wallet_mode: WalletMode;
+  mnemonic_backed_up: boolean;
+}
+
+export interface HotWalletConfirmBackupResponse {
+  mnemonic_backed_up: boolean;
+}
+
+export interface WalletBalance {
+  wallet_mode: WalletMode;
+  can_send: boolean;
+  confirmed_spendable_grains: number;
+  confirmed_spendable_xsl: string;
+  immature_grains: number;
+  immature_xsl: string;
+  unconfirmed_incoming_grains: number;
+  unconfirmed_incoming_xsl: string;
+  pending_outgoing_grains: number;
+  pending_outgoing_xsl: string;
+  total_grains: number;
+  total_xsl: string;
+  utxo_count: number;
+  spendable_utxo_count: number;
+  recommended_fee_per_byte: number;
+}
+
+export interface WalletReceiveAddress {
+  id: string;
+  hd_index: number | null;
+  address: string;
+  addr_hash: string;
+  label: string | null;
+  assigned_invoice_id: string | null;
+  created_at: string;
+}
+
+export interface WalletReceiveResponse {
+  wallet_mode: WalletMode;
+  current_address: string | null;
+  current_addr_hash: string | null;
+  payment_uri: string | null;
+  can_generate: boolean;
+  addresses: WalletReceiveAddress[];
+}
+
+export interface WalletGenerateReceiveResponse {
+  id: string;
+  hd_index: number;
+  address: string;
+  addr_hash: string;
+  label: string | null;
+  payment_uri: string;
+  created_at: string;
+}
+
+export interface WalletTransaction {
+  txid: string;
+  direction: string;
+  amount_grains: number;
+  amount_xsl: string;
+  fee_grains: number;
+  fee_xsl: string;
+  block_height: number | null;
+  timestamp: number | null;
+  confirmations: number;
+  coinbase: boolean;
+  status: string;
+  recipient_address: string | null;
+  note: string | null;
+}
+
+export interface EstimateFeeRequest {
+  recipient_address: string;
+  amount_xsl?: string;
+  amount_grains?: number;
+  fee_rate_grains_per_byte?: number;
+}
+
+export interface EstimateFeeResponse {
+  tx_bytes: number;
+  fee_grains: number;
+  fee_xsl: string;
+  fee_rate_grains_per_byte: number;
+  input_count: number;
+  has_change: boolean;
+  change_grains: number;
+  change_xsl: string;
+  max_sendable_grains: number;
+  max_sendable_xsl: string;
+}
+
+export interface SendCoinsRequest {
+  recipient_address: string;
+  amount_xsl?: string;
+  amount_grains?: number;
+  fee_rate_grains_per_byte?: number;
+  fast_fluff?: boolean;
+  note?: string;
+  totp_code: string;
+}
+
+export interface SendCoinsResponse {
+  txid: string;
+  recipient_address: string;
+  amount_grains: number;
+  amount_xsl: string;
+  fee_grains: number;
+  fee_xsl: string;
+  change_grains: number;
+  change_xsl: string;
+  tx_bytes: number;
+  fast_fluff: boolean;
 }
 
 export interface AddressImportInvalid {

@@ -20,6 +20,7 @@ class AuthStore {
   );
 
   isAdmin = $derived(this.user?.role === 'admin');
+  totpEnabled = $derived(Boolean(this.user?.totp_enabled));
 
   constructor() {
     setUnauthorizedHandler(() => {
@@ -95,6 +96,12 @@ class AuthStore {
     this.needsSetup = false;
     setCsrfToken(csrfToken);
     await this.refreshStores(initialStore?.id);
+  }
+
+  setTotpEnabled(enabled: boolean) {
+    if (this.user) {
+      this.user = { ...this.user, totp_enabled: enabled };
+    }
   }
 
   async logout() {

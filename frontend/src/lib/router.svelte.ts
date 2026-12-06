@@ -10,6 +10,7 @@ export type RouteMatch =
   | { name: 'admin-api-keys' }
   | { name: 'admin-webhooks' }
   | { name: 'admin-settings' }
+  | { name: 'admin-security' }
   | { name: 'admin-users' }
   | { name: 'root' }
   | { name: 'not-found'; path: string };
@@ -46,6 +47,7 @@ export function matchRoute(pathname: string): RouteMatch {
   if (path === '/admin/api-keys') return { name: 'admin-api-keys' };
   if (path === '/admin/webhooks') return { name: 'admin-webhooks' };
   if (path === '/admin/settings') return { name: 'admin-settings' };
+  if (path === '/admin/security') return { name: 'admin-security' };
   if (path === '/admin/users') return { name: 'admin-users' };
 
   return { name: 'not-found', path };

@@ -3,4 +3,5 @@
 pub mod dto;
 pub mod events;
 pub mod invoice;
+pub mod wallet;
 pub mod watcher;

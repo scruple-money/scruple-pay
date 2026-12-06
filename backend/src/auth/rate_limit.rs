@@ -66,6 +66,8 @@ impl RateLimiter {
 pub struct RateLimiters {
     /// Auth login / setup: 10 req / min
     pub auth: RateLimiter,
+    /// Authenticated TOTP / 2FA verification endpoints: 15 req / min
+    pub totp: RateLimiter,
     /// Public checkout API & SSE connects: 120 req / min
     pub checkout: RateLimiter,
     /// Merchant API & MCP: 300 req / min
@@ -76,6 +78,7 @@ impl Default for RateLimiters {
     fn default() -> Self {
         Self {
             auth: RateLimiter::per_minute(10),
+            totp: RateLimiter::per_minute(15),
             checkout: RateLimiter::per_minute(120),
             api: RateLimiter::per_minute(300),
         }

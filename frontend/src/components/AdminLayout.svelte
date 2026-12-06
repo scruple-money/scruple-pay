@@ -24,7 +24,7 @@
     const base = [
       { path: '/admin', match: 'admin-overview', label: 'Overview' },
       { path: '/admin/invoices', match: 'admin-invoices', label: 'Invoices' },
-      { path: '/admin/wallet', match: 'admin-wallet', label: 'Watch-Only Wallet' },
+      { path: '/admin/wallet', match: 'admin-wallet', label: 'Wallet' },
       { path: '/admin/api-keys', match: 'admin-api-keys', label: 'API Keys & MCP' },
       { path: '/admin/webhooks', match: 'admin-webhooks', label: 'Webhooks' },
       { path: '/admin/settings', match: 'admin-settings', label: 'Store Settings' },
@@ -191,6 +191,24 @@
         </a>
       {/each}
 
+      <div class="nav-section-label" style="margin-top: 16px;">Account</div>
+      <a
+        href="/admin/security"
+        class="nav-link"
+        class:nav-link-active={isActive('admin-security')}
+        onclick={(e) => {
+          e.preventDefault();
+          go('/admin/security');
+        }}
+      >
+        <span>Security &amp; 2FA</span>
+        {#if auth.totpEnabled}
+          <span class="badge badge-success" style="height: 18px; font-size: 10px; padding: 0 6px;">2FA</span>
+        {:else}
+          <span class="badge badge-neutral" style="height: 18px; font-size: 10px; padding: 0 6px;">Off</span>
+        {/if}
+      </a>
+
       <div class="nav-section-label" style="margin-top: 16px;">Developer</div>
       <a href="/api/docs" target="_blank" rel="noreferrer" class="nav-link">
         <span>REST API Docs</span>
@@ -205,10 +223,18 @@
     <!-- User Footer -->
     {#if auth.user}
       <div class="sidebar-user">
-        <div class="user-info">
+        <a
+          href="/admin/security"
+          class="user-info user-info-link"
+          title="Account Security & 2FA"
+          onclick={(e) => {
+            e.preventDefault();
+            go('/admin/security');
+          }}
+        >
           <div class="user-name">{auth.user.name}</div>
           <div class="user-email text-xs muted">{auth.user.email}</div>
-        </div>
+        </a>
         <button type="button" class="btn btn-ghost btn-xs" onclick={() => auth.logout()}>
           Logout
         </button>
@@ -428,6 +454,19 @@
 
   .user-info {
     min-width: 0;
+  }
+
+  .user-info-link {
+    color: inherit;
+    text-decoration: none;
+    border-radius: var(--radius-sm);
+    padding: 2px 4px;
+    margin: -2px -4px;
+  }
+
+  .user-info-link:hover {
+    background: var(--surface-subtle);
+    text-decoration: none;
   }
 
   .user-name {

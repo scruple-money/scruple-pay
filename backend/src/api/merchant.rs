@@ -61,6 +61,8 @@ pub async fn create_store_invoice(
         state.scruple.as_ref(),
         &state.event_bus,
         &state.webhooks,
+        &state.config.master_key,
+        &state.store_locks,
         &state.config.public_url,
         &store_id,
         input,

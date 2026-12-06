@@ -715,6 +715,18 @@ pub async fn list_store_addresses(
     Ok(rows)
 }
 
+pub async fn list_all_store_addr_hashes(
+    pool: &SqlitePool,
+    store_id: &str,
+) -> AppResult<Vec<String>> {
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT addr_hash FROM store_addresses WHERE store_id = ?")
+            .bind(store_id)
+            .fetch_all(pool)
+            .await?;
+    Ok(rows.into_iter().map(|(h,)| h).collect())
+}
+
 pub struct NewPoolAddress {
     pub address: String,
     pub addr_hash: String,
@@ -1602,6 +1614,814 @@ pub async fn insert_audit_log(
     .bind(&now)
     .execute(pool)
     .await?;
+    Ok(())
+}
+
+// ============================================================================
+// TOTP 2FA, Recovery Codes & Auth Challenges
+// ============================================================================
+
+pub async fn set_user_totp_pending_secret(
+    pool: &SqlitePool,
+    user_id: &str,
+    pending_secret_enc: &str,
+) -> AppResult<()> {
+    let now = now_rfc3339();
+    let res = sqlx::query(
+        "UPDATE users
+         SET totp_pending_secret_enc = ?, updated_at = ?
+         WHERE id = ? AND totp_enabled = 0",
+    )
+    .bind(pending_secret_enc)
+    .bind(&now)
+    .bind(user_id)
+    .execute(pool)
+    .await?;
+
+    if res.rows_affected() == 0 {
+        return Err(AppError::conflict(
+            "TOTP_ALREADY_ENABLED",
+            "Two-factor authentication is already enabled on this account",
+        ));
+    }
+    Ok(())
+}
+
+/// Atomically promote `totp_pending_secret_enc` -> `totp_secret_enc`, enable 2FA,
+/// record `totp_last_used_step`, and persist hashed single-use recovery codes.
+pub async fn enable_user_totp_atomic(
+    pool: &SqlitePool,
+    user_id: &str,
+    matched_step: i64,
+    recovery_code_hashes: &[String],
+) -> AppResult<()> {
+    let now = now_rfc3339();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+
+    let res = sqlx::query(
+        "UPDATE users
+         SET totp_secret_enc = totp_pending_secret_enc,
+             totp_pending_secret_enc = NULL,
+             totp_enabled = 1,
+             totp_last_used_step = ?,
+             totp_enabled_at = ?,
+             updated_at = ?
+         WHERE id = ? AND totp_enabled = 0 AND totp_pending_secret_enc IS NOT NULL",
+    )
+    .bind(matched_step)
+    .bind(&now)
+    .bind(&now)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+
+    if res.rows_affected() == 0 {
+        return Err(AppError::bad_request(
+            "TOTP_NOT_PENDING",
+            "No pending 2FA setup found; start setup first",
+        ));
+    }
+
+    sqlx::query("DELETE FROM user_recovery_codes WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+
+    for code_hash in recovery_code_hashes {
+        let id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO user_recovery_codes (id, user_id, code_hash, used_at, created_at)
+             VALUES (?, ?, ?, NULL, ?)",
+        )
+        .bind(&id)
+        .bind(user_id)
+        .bind(code_hash)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Atomically claim a TOTP time step strictly greater than `totp_last_used_step`.
+/// Returns `Ok(true)` iff claimed (not replayed); `Ok(false)` if already used or 2FA disabled.
+pub async fn claim_totp_step_atomic(
+    pool: &SqlitePool,
+    user_id: &str,
+    matched_step: i64,
+) -> AppResult<bool> {
+    let now = now_rfc3339();
+    let res = sqlx::query(
+        "UPDATE users
+         SET totp_last_used_step = ?, updated_at = ?
+         WHERE id = ?
+           AND totp_enabled = 1
+           AND (totp_last_used_step IS NULL OR totp_last_used_step < ?)",
+    )
+    .bind(matched_step)
+    .bind(&now)
+    .bind(user_id)
+    .bind(matched_step)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// Atomically consume a single-use recovery code hash.
+/// Returns `Ok(true)` iff an unused code matched and was marked used.
+pub async fn consume_recovery_code_atomic(
+    pool: &SqlitePool,
+    user_id: &str,
+    code_hash: &str,
+) -> AppResult<bool> {
+    let now = now_rfc3339();
+    let res = sqlx::query(
+        "UPDATE user_recovery_codes
+         SET used_at = ?
+         WHERE user_id = ? AND code_hash = ? AND used_at IS NULL",
+    )
+    .bind(&now)
+    .bind(user_id)
+    .bind(code_hash)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+pub async fn count_remaining_recovery_codes(pool: &SqlitePool, user_id: &str) -> AppResult<i64> {
+    let count: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM user_recovery_codes WHERE user_id = ? AND used_at IS NULL",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(count.0)
+}
+
+pub async fn replace_recovery_codes_atomic(
+    pool: &SqlitePool,
+    user_id: &str,
+    code_hashes: &[String],
+) -> AppResult<()> {
+    let now = now_rfc3339();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+
+    sqlx::query("DELETE FROM user_recovery_codes WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+
+    for code_hash in code_hashes {
+        let id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO user_recovery_codes (id, user_id, code_hash, used_at, created_at)
+             VALUES (?, ?, ?, NULL, ?)",
+        )
+        .bind(&id)
+        .bind(user_id)
+        .bind(code_hash)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn disable_user_totp_atomic(pool: &SqlitePool, user_id: &str) -> AppResult<()> {
+    let now = now_rfc3339();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+
+    sqlx::query(
+        "UPDATE users
+         SET totp_enabled = 0,
+             totp_secret_enc = NULL,
+             totp_pending_secret_enc = NULL,
+             totp_last_used_step = NULL,
+             totp_enabled_at = NULL,
+             updated_at = ?
+         WHERE id = ?",
+    )
+    .bind(&now)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("DELETE FROM user_recovery_codes WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query("DELETE FROM auth_challenges WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn create_auth_challenge(
+    pool: &SqlitePool,
+    token_hash: &str,
+    user_id: &str,
+    expires_at: &str,
+    ip_address: Option<&str>,
+    user_agent: Option<&str>,
+) -> AppResult<()> {
+    let now = now_rfc3339();
+    sqlx::query(
+        "INSERT INTO auth_challenges (
+            token_hash, user_id, attempts, expires_at, consumed_at, ip_address, user_agent, created_at
+         ) VALUES (?, ?, 0, ?, NULL, ?, ?, ?)",
+    )
+    .bind(token_hash)
+    .bind(user_id)
+    .bind(expires_at)
+    .bind(ip_address)
+    .bind(user_agent)
+    .bind(&now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn get_auth_challenge(
+    pool: &SqlitePool,
+    token_hash: &str,
+) -> AppResult<Option<AuthChallengeRow>> {
+    let row = sqlx::query_as::<_, AuthChallengeRow>(
+        "SELECT * FROM auth_challenges WHERE token_hash = ?",
+    )
+    .bind(token_hash)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+/// Atomically reserve one verification attempt slot on an unconsumed, unexpired challenge
+/// with `attempts < 5`. Returns `Ok(true)` iff an attempt slot was reserved.
+pub async fn reserve_auth_challenge_attempt_atomic(
+    pool: &SqlitePool,
+    token_hash: &str,
+) -> AppResult<bool> {
+    let now = now_rfc3339();
+    let res = sqlx::query(
+        "UPDATE auth_challenges
+         SET attempts = attempts + 1
+         WHERE token_hash = ?
+           AND consumed_at IS NULL
+           AND expires_at > ?
+           AND attempts < 5",
+    )
+    .bind(token_hash)
+    .bind(&now)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+pub async fn consume_auth_challenge_atomic(
+    pool: &SqlitePool,
+    token_hash: &str,
+) -> AppResult<bool> {
+    let now = now_rfc3339();
+    let res = sqlx::query(
+        "UPDATE auth_challenges
+         SET consumed_at = ?
+         WHERE token_hash = ?
+           AND consumed_at IS NULL
+           AND expires_at > ?
+           AND attempts <= 5",
+    )
+    .bind(&now)
+    .bind(token_hash)
+    .bind(&now)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+// ============================================================================
+// Hot Wallet & Broadcasts
+// ============================================================================
+
+pub struct NewHotWalletAddress {
+    pub hd_index: i64,
+    pub is_change: bool,
+    pub address: String,
+    pub addr_hash: String,
+    pub pubkey_hex: String,
+    pub label: Option<String>,
+    pub assigned_invoice_id: Option<String>,
+}
+
+pub struct CreateHotWalletParams {
+    pub store_id: String,
+    pub master_seed_encrypted: String,
+    pub mnemonic_backed_up: bool,
+    pub next_receive_index: i64,
+    pub next_change_index: i64,
+    pub created_by_user_id: String,
+}
+
+pub async fn get_store_hot_wallet(
+    pool: &SqlitePool,
+    store_id: &str,
+) -> AppResult<Option<StoreHotWalletRow>> {
+    let row = sqlx::query_as::<_, StoreHotWalletRow>(
+        "SELECT * FROM store_hot_wallets WHERE store_id = ?",
+    )
+    .bind(store_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn create_store_hot_wallet_atomic(
+    pool: &SqlitePool,
+    params: CreateHotWalletParams,
+    initial_addresses: &[NewHotWalletAddress],
+    activate: bool,
+) -> AppResult<StoreHotWalletRow> {
+    let now = now_rfc3339();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+
+    let existing: Option<(String,)> =
+        sqlx::query_as("SELECT store_id FROM store_hot_wallets WHERE store_id = ?")
+            .bind(&params.store_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if existing.is_some() {
+        return Err(AppError::conflict(
+            "HOT_WALLET_ALREADY_EXISTS",
+            "This store already has an initialized hot wallet",
+        ));
+    }
+
+    sqlx::query(
+        "INSERT INTO store_hot_wallets (
+            store_id, master_seed_encrypted, mnemonic_backed_up,
+            next_receive_index, next_change_index, created_by_user_id, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&params.store_id)
+    .bind(&params.master_seed_encrypted)
+    .bind(i64::from(params.mnemonic_backed_up))
+    .bind(params.next_receive_index)
+    .bind(params.next_change_index)
+    .bind(&params.created_by_user_id)
+    .bind(&now)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+
+    for addr in initial_addresses {
+        let id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT OR IGNORE INTO hot_wallet_addresses (
+                id, store_id, hd_index, is_change, address, addr_hash,
+                pubkey_hex, label, assigned_invoice_id, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(&params.store_id)
+        .bind(addr.hd_index)
+        .bind(i64::from(addr.is_change))
+        .bind(&addr.address)
+        .bind(&addr.addr_hash)
+        .bind(&addr.pubkey_hex)
+        .bind(addr.label.as_deref())
+        .bind(addr.assigned_invoice_id.as_deref())
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    if activate {
+        sqlx::query("UPDATE stores SET wallet_mode = 'hot_wallet', updated_at = ? WHERE id = ?")
+            .bind(&now)
+            .bind(&params.store_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    let row = sqlx::query_as::<_, StoreHotWalletRow>(
+        "SELECT * FROM store_hot_wallets WHERE store_id = ?",
+    )
+    .bind(&params.store_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(row)
+}
+
+pub async fn confirm_hot_wallet_backup(
+    pool: &SqlitePool,
+    store_id: &str,
+) -> AppResult<StoreHotWalletRow> {
+    let now = now_rfc3339();
+    let res = sqlx::query(
+        "UPDATE store_hot_wallets SET mnemonic_backed_up = 1, updated_at = ? WHERE store_id = ?",
+    )
+    .bind(&now)
+    .bind(store_id)
+    .execute(pool)
+    .await?;
+
+    if res.rows_affected() == 0 {
+        return Err(AppError::bad_request(
+            "HOT_WALLET_NOT_INITIALIZED",
+            "Store does not have an initialized hot wallet",
+        ));
+    }
+
+    get_store_hot_wallet(pool, store_id)
+        .await?
+        .ok_or_else(|| {
+            AppError::bad_request(
+                "HOT_WALLET_NOT_INITIALIZED",
+                "Store does not have an initialized hot wallet",
+            )
+        })
+}
+
+pub async fn count_hot_wallet_addresses(pool: &SqlitePool, store_id: &str) -> AppResult<i64> {
+    let count: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM hot_wallet_addresses WHERE store_id = ?")
+            .bind(store_id)
+            .fetch_one(pool)
+            .await?;
+    Ok(count.0)
+}
+
+pub async fn list_hot_wallet_addresses(
+    pool: &SqlitePool,
+    store_id: &str,
+    is_change: Option<bool>,
+) -> AppResult<Vec<HotWalletAddressRow>> {
+    let rows = match is_change {
+        Some(change) => {
+            sqlx::query_as::<_, HotWalletAddressRow>(
+                "SELECT * FROM hot_wallet_addresses
+                 WHERE store_id = ? AND is_change = ?
+                 ORDER BY hd_index ASC",
+            )
+            .bind(store_id)
+            .bind(i64::from(change))
+            .fetch_all(pool)
+            .await?
+        }
+        None => {
+            sqlx::query_as::<_, HotWalletAddressRow>(
+                "SELECT * FROM hot_wallet_addresses
+                 WHERE store_id = ?
+                 ORDER BY hd_index ASC",
+            )
+            .bind(store_id)
+            .fetch_all(pool)
+            .await?
+        }
+    };
+    Ok(rows)
+}
+
+pub async fn list_hot_wallet_receive_addresses_desc(
+    pool: &SqlitePool,
+    store_id: &str,
+    limit: i64,
+) -> AppResult<Vec<HotWalletAddressRow>> {
+    let rows = sqlx::query_as::<_, HotWalletAddressRow>(
+        "SELECT * FROM hot_wallet_addresses
+         WHERE store_id = ? AND is_change = 0
+         ORDER BY hd_index DESC
+         LIMIT ?",
+    )
+    .bind(store_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn list_unassigned_hot_receive_addresses(
+    pool: &SqlitePool,
+    store_id: &str,
+) -> AppResult<Vec<HotWalletAddressRow>> {
+    let rows = sqlx::query_as::<_, HotWalletAddressRow>(
+        "SELECT * FROM hot_wallet_addresses
+         WHERE store_id = ? AND is_change = 0 AND assigned_invoice_id IS NULL
+         ORDER BY hd_index ASC",
+    )
+    .bind(store_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn insert_hot_wallet_address_and_advance_index(
+    pool: &SqlitePool,
+    store_id: &str,
+    addr: &NewHotWalletAddress,
+    next_index: i64,
+) -> AppResult<HotWalletAddressRow> {
+    let now = now_rfc3339();
+    let id = Uuid::new_v4().to_string();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+
+    sqlx::query(
+        "INSERT OR IGNORE INTO hot_wallet_addresses (
+            id, store_id, hd_index, is_change, address, addr_hash,
+            pubkey_hex, label, assigned_invoice_id, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(store_id)
+    .bind(addr.hd_index)
+    .bind(i64::from(addr.is_change))
+    .bind(&addr.address)
+    .bind(&addr.addr_hash)
+    .bind(&addr.pubkey_hex)
+    .bind(addr.label.as_deref())
+    .bind(addr.assigned_invoice_id.as_deref())
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+
+    if addr.is_change {
+        sqlx::query(
+            "UPDATE store_hot_wallets
+             SET next_change_index = MAX(next_change_index, ?), updated_at = ?
+             WHERE store_id = ?",
+        )
+        .bind(next_index)
+        .bind(&now)
+        .bind(store_id)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE store_hot_wallets
+             SET next_receive_index = MAX(next_receive_index, ?), updated_at = ?
+             WHERE store_id = ?",
+        )
+        .bind(next_index)
+        .bind(&now)
+        .bind(store_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    let row = sqlx::query_as::<_, HotWalletAddressRow>(
+        "SELECT * FROM hot_wallet_addresses WHERE store_id = ? AND hd_index = ?",
+    )
+    .bind(store_id)
+    .bind(addr.hd_index)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(row)
+}
+
+pub enum HotInvoiceAddressSource {
+    ExistingRowId(String),
+    Fresh {
+        addr: NewHotWalletAddress,
+        next_receive_index: i64,
+    },
+}
+
+/// Atomically bind a hot-wallet receive address (existing unassigned or freshly derived)
+/// to a new invoice and persist the invoice inside a single `BEGIN IMMEDIATE` transaction.
+pub async fn create_hot_wallet_invoice_atomic(
+    pool: &SqlitePool,
+    req: NewInvoiceRequest,
+    source: HotInvoiceAddressSource,
+) -> AppResult<InvoiceRow> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let now = now_rfc3339();
+
+    let (payment_address, payment_addr_hash) = match source {
+        HotInvoiceAddressSource::ExistingRowId(row_id) => {
+            let claimed = sqlx::query_as::<_, HotWalletAddressRow>(
+                "UPDATE hot_wallet_addresses
+                 SET assigned_invoice_id = ?
+                 WHERE id = ? AND store_id = ? AND is_change = 0 AND assigned_invoice_id IS NULL
+                 RETURNING *",
+            )
+            .bind(&req.id)
+            .bind(&row_id)
+            .bind(&req.store_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+            let Some(addr_row) = claimed else {
+                return Err(AppError::conflict(
+                    "ADDRESS_ALLOCATION_CONFLICT",
+                    "Hot wallet address was concurrently assigned; retry invoice creation",
+                ));
+            };
+            (addr_row.address, addr_row.addr_hash)
+        }
+        HotInvoiceAddressSource::Fresh {
+            addr,
+            next_receive_index,
+        } => {
+            let id = Uuid::new_v4().to_string();
+            sqlx::query(
+                "INSERT INTO hot_wallet_addresses (
+                    id, store_id, hd_index, is_change, address, addr_hash,
+                    pubkey_hex, label, assigned_invoice_id, created_at
+                 ) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&id)
+            .bind(&req.store_id)
+            .bind(addr.hd_index)
+            .bind(&addr.address)
+            .bind(&addr.addr_hash)
+            .bind(&addr.pubkey_hex)
+            .bind(addr.label.as_deref())
+            .bind(&req.id)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "UPDATE store_hot_wallets
+                 SET next_receive_index = MAX(next_receive_index, ?), updated_at = ?
+                 WHERE store_id = ?",
+            )
+            .bind(next_receive_index)
+            .bind(&now)
+            .bind(&req.store_id)
+            .execute(&mut *tx)
+            .await?;
+
+            (addr.address, addr.addr_hash)
+        }
+    };
+
+    let payment_uri = format_payment_uri(&payment_address, req.amount_grains);
+
+    sqlx::query(
+        "INSERT INTO invoices (
+            id, store_id, order_id, description, amount_grains, received_grains,
+            confirmed_grains, payment_address, payment_addr_hash, payment_addr_version,
+            payment_uri, required_confirmations, status, status_reason,
+            double_spend_detected, metadata_json, redirect_url, expires_at,
+            paid_at, settled_at, created_at, updated_at
+         ) VALUES (
+            ?, ?, ?, ?, ?, 0, 0, ?, ?, 1, ?, ?, 'new', NULL, 0, ?, ?, ?, NULL, NULL, ?, ?
+         )",
+    )
+    .bind(&req.id)
+    .bind(&req.store_id)
+    .bind(req.order_id.as_deref())
+    .bind(req.description.as_deref())
+    .bind(req.amount_grains as i64)
+    .bind(&payment_address)
+    .bind(&payment_addr_hash)
+    .bind(&payment_uri)
+    .bind(req.required_confirmations)
+    .bind(&req.metadata_json)
+    .bind(req.redirect_url.as_deref())
+    .bind(&req.expires_at)
+    .bind(&now)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+
+    let row = sqlx::query_as::<_, InvoiceRow>("SELECT * FROM invoices WHERE id = ?")
+        .bind(&req.id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(row)
+}
+
+pub struct NewWalletBroadcast {
+    pub store_id: String,
+    pub txid: String,
+    pub recipient_address: String,
+    pub recipient_addr_hash: String,
+    pub recipient_addr_version: i64,
+    pub amount_grains: i64,
+    pub fee_grains: i64,
+    pub change_grains: i64,
+    pub change_address: Option<String>,
+    pub tx_bytes: i64,
+    pub fast_fluff: bool,
+    pub spent_outpoints_json: String,
+    pub initiated_by_user_id: String,
+    pub note: Option<String>,
+}
+
+pub async fn insert_wallet_broadcast(
+    pool: &SqlitePool,
+    b: NewWalletBroadcast,
+) -> AppResult<WalletBroadcastRow> {
+    let id = Uuid::new_v4().to_string();
+    let now = now_rfc3339();
+    sqlx::query(
+        "INSERT INTO wallet_broadcasts (
+            id, store_id, txid, recipient_address, recipient_addr_hash, recipient_addr_version,
+            amount_grains, fee_grains, change_grains, change_address, tx_bytes, fast_fluff,
+            spent_outpoints_json, status, initiated_by_user_id, note, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'broadcast', ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&b.store_id)
+    .bind(&b.txid)
+    .bind(&b.recipient_address)
+    .bind(&b.recipient_addr_hash)
+    .bind(b.recipient_addr_version)
+    .bind(b.amount_grains)
+    .bind(b.fee_grains)
+    .bind(b.change_grains)
+    .bind(b.change_address.as_deref())
+    .bind(b.tx_bytes)
+    .bind(i64::from(b.fast_fluff))
+    .bind(&b.spent_outpoints_json)
+    .bind(&b.initiated_by_user_id)
+    .bind(b.note.as_deref())
+    .bind(&now)
+    .bind(&now)
+    .execute(pool)
+    .await?;
+
+    let row = sqlx::query_as::<_, WalletBroadcastRow>(
+        "SELECT * FROM wallet_broadcasts WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_one(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn list_wallet_broadcasts_for_store(
+    pool: &SqlitePool,
+    store_id: &str,
+    limit: i64,
+) -> AppResult<Vec<WalletBroadcastRow>> {
+    let rows = sqlx::query_as::<_, WalletBroadcastRow>(
+        "SELECT * FROM wallet_broadcasts
+         WHERE store_id = ?
+         ORDER BY created_at DESC
+         LIMIT ?",
+    )
+    .bind(store_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn list_pending_wallet_broadcasts(
+    pool: &SqlitePool,
+    store_id: Option<&str>,
+) -> AppResult<Vec<WalletBroadcastRow>> {
+    let rows = match store_id {
+        Some(sid) => {
+            sqlx::query_as::<_, WalletBroadcastRow>(
+                "SELECT * FROM wallet_broadcasts
+                 WHERE store_id = ? AND status = 'broadcast'
+                 ORDER BY created_at ASC",
+            )
+            .bind(sid)
+            .fetch_all(pool)
+            .await?
+        }
+        None => {
+            sqlx::query_as::<_, WalletBroadcastRow>(
+                "SELECT * FROM wallet_broadcasts
+                 WHERE status = 'broadcast'
+                 ORDER BY created_at ASC",
+            )
+            .fetch_all(pool)
+            .await?
+        }
+    };
+    Ok(rows)
+}
+
+pub async fn update_wallet_broadcast_status(
+    pool: &SqlitePool,
+    broadcast_id: &str,
+    status: &str,
+) -> AppResult<()> {
+    let now = now_rfc3339();
+    sqlx::query("UPDATE wallet_broadcasts SET status = ?, updated_at = ? WHERE id = ?")
+        .bind(status)
+        .bind(&now)
+        .bind(broadcast_id)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 

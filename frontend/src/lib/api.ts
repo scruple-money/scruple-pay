@@ -6,23 +6,41 @@ import type {
   BootstrapStatus,
   CheckoutInvoice,
   CreatedApiKey,
+  EstimateFeeRequest,
+  EstimateFeeResponse,
   GlobalRole,
+  HotWalletConfirmBackupResponse,
+  HotWalletCreateResponse,
+  HotWalletImportResponse,
   Invoice,
   InvoiceStatus,
   ListResponse,
+  Login2faResponse,
+  LoginResponse,
   NodeMode,
   NodeSettings,
   NodeStatus,
   PaginatedInvoices,
+  RegenerateRecoveryCodesResponse,
   ScrupleNetwork,
+  SendCoinsRequest,
+  SendCoinsResponse,
   Store,
   StoreMember,
   StoreRole,
   StoreStats,
+  TwoFactorDisableResponse,
+  TwoFactorEnableResponse,
+  TwoFactorSetupResponse,
+  TwoFactorStatus,
   UpdateNodeSettingsResponse,
   User,
+  WalletBalance,
+  WalletGenerateReceiveResponse,
   WalletMode,
+  WalletReceiveResponse,
   WalletSummary,
+  WalletTransaction,
   Webhook,
   WebhookDelivery,
 } from './types';
@@ -94,12 +112,18 @@ async function request<T>(
   }
 
   if (!res.ok) {
-    if (res.status === 401 && !options?.skipUnauthorizedHandler && onUnauthorized) {
+    const env = parsed as ApiErrorEnvelope | null;
+    const errorCode = env?.error?.code || 'HTTP_ERROR';
+    const isInteractiveAuthError =
+      errorCode === 'TOTP_INVALID' ||
+      errorCode === 'INVALID_CREDENTIALS' ||
+      errorCode === 'AUTH_CHALLENGE_EXPIRED';
+
+    if (res.status === 401 && !options?.skipUnauthorizedHandler && !isInteractiveAuthError && onUnauthorized) {
       onUnauthorized();
     }
-    const env = parsed as ApiErrorEnvelope | null;
     if (env?.error?.message) {
-      throw new ApiError(res.status, env.error.code || 'API_ERROR', env.error.message);
+      throw new ApiError(res.status, errorCode, env.error.message);
     }
     throw new ApiError(
       res.status,
@@ -137,8 +161,14 @@ export const api = {
     });
   },
 
-  login(payload: { email: string; password: string }): Promise<AuthSessionResponse> {
-    return request<AuthSessionResponse>('POST', '/api/admin/auth/login', payload, {
+  login(payload: { email: string; password: string }): Promise<LoginResponse> {
+    return request<LoginResponse>('POST', '/api/admin/auth/login', payload, {
+      skipUnauthorizedHandler: true,
+    });
+  },
+
+  login2fa(payload: { challenge_token: string; code: string }): Promise<Login2faResponse> {
+    return request<Login2faResponse>('POST', '/api/admin/auth/login/2fa', payload, {
       skipUnauthorizedHandler: true,
     });
   },
@@ -151,6 +181,34 @@ export const api = {
     return request<AuthSessionResponse>('GET', '/api/admin/auth/me', undefined, {
       skipUnauthorizedHandler: true,
     });
+  },
+
+  // Account Security / TOTP 2FA
+  getTwoFactorStatus(): Promise<TwoFactorStatus> {
+    return request<TwoFactorStatus>('GET', '/api/admin/account/2fa');
+  },
+
+  setupTwoFactor(): Promise<TwoFactorSetupResponse> {
+    return request<TwoFactorSetupResponse>('POST', '/api/admin/account/2fa/setup', {});
+  },
+
+  enableTwoFactor(payload: { code: string }): Promise<TwoFactorEnableResponse> {
+    return request<TwoFactorEnableResponse>('POST', '/api/admin/account/2fa/enable', payload);
+  },
+
+  disableTwoFactor(payload: { password: string; code: string }): Promise<TwoFactorDisableResponse> {
+    return request<TwoFactorDisableResponse>('POST', '/api/admin/account/2fa/disable', payload);
+  },
+
+  regenerateRecoveryCodes(payload: {
+    password: string;
+    code: string;
+  }): Promise<RegenerateRecoveryCodesResponse> {
+    return request<RegenerateRecoveryCodesResponse>(
+      'POST',
+      '/api/admin/account/2fa/recovery-codes/regenerate',
+      payload
+    );
   },
 
   // Stores
@@ -313,6 +371,92 @@ export const api = {
     return request<void>(
       'DELETE',
       `/api/admin/stores/${encodeURIComponent(storeId)}/wallet/addresses/${encodeURIComponent(addressId)}`
+    );
+  },
+
+  // Hot Wallet & Send/Receive
+  createHotWallet(
+    storeId: string,
+    payload?: { activate?: boolean }
+  ): Promise<HotWalletCreateResponse> {
+    return request<HotWalletCreateResponse>(
+      'POST',
+      `/api/admin/stores/${encodeURIComponent(storeId)}/wallet/hot/create`,
+      payload ?? { activate: true }
+    );
+  },
+
+  importHotWallet(
+    storeId: string,
+    payload: { mnemonic: string; activate?: boolean; gap_limit?: number }
+  ): Promise<HotWalletImportResponse> {
+    return request<HotWalletImportResponse>(
+      'POST',
+      `/api/admin/stores/${encodeURIComponent(storeId)}/wallet/hot/import`,
+      payload
+    );
+  },
+
+  confirmHotWalletBackup(storeId: string): Promise<HotWalletConfirmBackupResponse> {
+    return request<HotWalletConfirmBackupResponse>(
+      'POST',
+      `/api/admin/stores/${encodeURIComponent(storeId)}/wallet/hot/confirm-backup`,
+      {}
+    );
+  },
+
+  getWalletBalance(storeId: string): Promise<WalletBalance> {
+    return request<WalletBalance>(
+      'GET',
+      `/api/admin/stores/${encodeURIComponent(storeId)}/wallet/balance`
+    );
+  },
+
+  getWalletReceive(storeId: string): Promise<WalletReceiveResponse> {
+    return request<WalletReceiveResponse>(
+      'GET',
+      `/api/admin/stores/${encodeURIComponent(storeId)}/wallet/receive`
+    );
+  },
+
+  generateWalletReceiveAddress(
+    storeId: string,
+    payload?: { label?: string | null }
+  ): Promise<WalletGenerateReceiveResponse> {
+    return request<WalletGenerateReceiveResponse>(
+      'POST',
+      `/api/admin/stores/${encodeURIComponent(storeId)}/wallet/receive`,
+      payload ?? {}
+    );
+  },
+
+  async listWalletTransactions(storeId: string): Promise<WalletTransaction[]> {
+    const res = await request<ListResponse<WalletTransaction>>(
+      'GET',
+      `/api/admin/stores/${encodeURIComponent(storeId)}/wallet/transactions`
+    );
+    return res.items;
+  },
+
+  estimateWalletFee(
+    storeId: string,
+    payload: EstimateFeeRequest
+  ): Promise<EstimateFeeResponse> {
+    return request<EstimateFeeResponse>(
+      'POST',
+      `/api/admin/stores/${encodeURIComponent(storeId)}/wallet/estimate-fee`,
+      payload
+    );
+  },
+
+  sendWalletCoins(
+    storeId: string,
+    payload: SendCoinsRequest
+  ): Promise<SendCoinsResponse> {
+    return request<SendCoinsResponse>(
+      'POST',
+      `/api/admin/stores/${encodeURIComponent(storeId)}/wallet/send`,
+      payload
     );
   },
 

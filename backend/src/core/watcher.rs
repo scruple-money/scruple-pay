@@ -43,13 +43,19 @@ impl PaymentWatcher {
         }
     }
 
-    /// Execute one full polling cycle across all active & late-grace-window invoices.
+    /// Execute one full polling cycle across all active & late-grace-window invoices
+    /// plus pending outgoing hot-wallet broadcasts.
     /// Publicly exposed so integration tests can drive watcher transitions deterministically.
     pub async fn tick(&self) -> AppResult<()> {
         let watchable = repo::list_watchable_invoices(&self.db).await?;
-        if watchable.is_empty() {
-            return Ok(());
+        if !watchable.is_empty() {
+            self.reconcile_invoices(watchable).await?;
         }
+        self.reconcile_pending_broadcasts().await?;
+        Ok(())
+    }
+
+    async fn reconcile_invoices(&self, watchable: Vec<InvoiceRow>) -> AppResult<()> {
 
         // Load unique stores referenced by watchable invoices.
         let mut stores: HashMap<String, StoreRow> = HashMap::new();
@@ -165,6 +171,84 @@ impl PaymentWatcher {
                     error = %err,
                     "failed to reconcile invoice"
                 );
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Reconcile pending outgoing hot-wallet broadcasts (`status = 'broadcast'`) against
+    /// confirmed `address_history` so confirmed sends move to `confirmed` and release their
+    /// pending-spent outpoint locks (and stale dropped txs older than 2 hours move to `dropped`).
+    async fn reconcile_pending_broadcasts(&self) -> AppResult<()> {
+        let pending = repo::list_pending_wallet_broadcasts(&self.db, None).await?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+
+        let mut by_store: HashMap<String, Vec<crate::db::models::WalletBroadcastRow>> =
+            HashMap::new();
+        for b in pending {
+            by_store.entry(b.store_id.clone()).or_default().push(b);
+        }
+
+        let drop_cutoff = Utc::now() - chrono::Duration::hours(2);
+
+        for (store_id, broadcasts) in by_store {
+            let mut hashes: Vec<String> = Vec::new();
+            let mut seen = HashSet::new();
+
+            if let Ok(hot_addrs) = repo::list_hot_wallet_addresses(&self.db, &store_id, None).await
+            {
+                for a in hot_addrs {
+                    let h = a.addr_hash.to_ascii_lowercase();
+                    if seen.insert(h.clone()) {
+                        hashes.push(h);
+                    }
+                }
+            }
+            for b in &broadcasts {
+                let h = b.recipient_addr_hash.to_ascii_lowercase();
+                if seen.insert(h.clone()) {
+                    hashes.push(h);
+                }
+            }
+
+            if hashes.is_empty() {
+                continue;
+            }
+
+            let history = match self.scruple.address_history(&hashes, true).await {
+                Ok(h) => h,
+                Err(err) => {
+                    tracing::warn!(
+                        store_id = %store_id,
+                        error = %err,
+                        "failed to poll address_history for pending wallet broadcasts"
+                    );
+                    continue;
+                }
+            };
+
+            let mut tx_confs: HashMap<String, u64> = HashMap::new();
+            for item in history {
+                tx_confs.insert(item.txid.to_ascii_lowercase(), item.confirmations);
+            }
+
+            for b in broadcasts {
+                let key = b.txid.to_ascii_lowercase();
+                if let Some(&confs) = tx_confs.get(&key) {
+                    if confs >= 1 {
+                        let _ =
+                            repo::update_wallet_broadcast_status(&self.db, &b.id, "confirmed")
+                                .await;
+                    }
+                } else if let Some(created_at) = repo::parse_rfc3339(&b.created_at) {
+                    if created_at <= drop_cutoff {
+                        let _ =
+                            repo::update_wallet_broadcast_status(&self.db, &b.id, "dropped").await;
+                    }
+                }
             }
         }
 

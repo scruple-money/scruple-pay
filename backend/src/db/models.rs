@@ -11,6 +11,11 @@ pub struct UserRow {
     pub password_hash: String,
     pub role: String,
     pub is_active: i64,
+    pub totp_enabled: i64,
+    pub totp_secret_enc: Option<String>,
+    pub totp_pending_secret_enc: Option<String>,
+    pub totp_last_used_step: Option<i64>,
+    pub totp_enabled_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -24,6 +29,17 @@ impl fmt::Debug for UserRow {
             .field("password_hash", &"[REDACTED]")
             .field("role", &self.role)
             .field("is_active", &self.is_active)
+            .field("totp_enabled", &self.totp_enabled)
+            .field(
+                "totp_secret_enc",
+                &self.totp_secret_enc.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "totp_pending_secret_enc",
+                &self.totp_pending_secret_enc.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("totp_last_used_step", &self.totp_last_used_step)
+            .field("totp_enabled_at", &self.totp_enabled_at)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
             .finish()
@@ -257,4 +273,92 @@ pub struct WebhookDeliveryRow {
     pub next_retry_at: Option<String>,
     pub created_at: String,
     pub completed_at: Option<String>,
+}
+
+#[derive(Clone, FromRow)]
+pub struct AuthChallengeRow {
+    pub token_hash: String,
+    pub user_id: String,
+    pub attempts: i64,
+    pub expires_at: String,
+    pub consumed_at: Option<String>,
+    pub ip_address: Option<String>,
+    pub user_agent: Option<String>,
+    pub created_at: String,
+}
+
+impl fmt::Debug for AuthChallengeRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthChallengeRow")
+            .field("token_hash", &"[REDACTED]")
+            .field("user_id", &self.user_id)
+            .field("attempts", &self.attempts)
+            .field("expires_at", &self.expires_at)
+            .field("consumed_at", &self.consumed_at)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
+#[derive(Clone, FromRow)]
+pub struct StoreHotWalletRow {
+    pub store_id: String,
+    pub master_seed_encrypted: String,
+    pub mnemonic_backed_up: i64,
+    pub next_receive_index: i64,
+    pub next_change_index: i64,
+    pub created_by_user_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl fmt::Debug for StoreHotWalletRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoreHotWalletRow")
+            .field("store_id", &self.store_id)
+            .field("master_seed_encrypted", &"[REDACTED]")
+            .field("mnemonic_backed_up", &self.mnemonic_backed_up)
+            .field("next_receive_index", &self.next_receive_index)
+            .field("next_change_index", &self.next_change_index)
+            .field("created_by_user_id", &self.created_by_user_id)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct HotWalletAddressRow {
+    pub id: String,
+    pub store_id: String,
+    pub hd_index: i64,
+    pub is_change: i64,
+    pub address: String,
+    pub addr_hash: String,
+    pub pubkey_hex: String,
+    pub label: Option<String>,
+    pub assigned_invoice_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct WalletBroadcastRow {
+    pub id: String,
+    pub store_id: String,
+    pub txid: String,
+    pub recipient_address: String,
+    pub recipient_addr_hash: String,
+    pub recipient_addr_version: i64,
+    pub amount_grains: i64,
+    pub fee_grains: i64,
+    pub change_grains: i64,
+    pub change_address: Option<String>,
+    pub tx_bytes: i64,
+    pub fast_fluff: i64,
+    pub spent_outpoints_json: String,
+    pub status: String,
+    pub initiated_by_user_id: Option<String>,
+    pub note: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
 }

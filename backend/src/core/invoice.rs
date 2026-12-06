@@ -6,10 +6,11 @@ use sqlx::SqlitePool;
 use crate::auth::crypto::{generate_invoice_id, validate_http_url};
 use crate::core::dto::{build_checkout_response, build_invoice_response, InvoiceResponse};
 use crate::core::events::CheckoutEventBus;
+use crate::core::wallet::{allocate_hot_wallet_invoice, StoreLocks};
 use crate::db::repo::{self, InvoiceStateUpdate, NewInvoiceRequest};
 use crate::error::{AppError, AppResult};
 use crate::traits::ScrupleGateway;
-use crate::types::{parse_xsl_to_grains, DUST_FLOOR_GRAINS};
+use crate::types::{parse_xsl_to_grains, WalletMode, DUST_FLOOR_GRAINS};
 use crate::webhooks::dispatcher::WebhookDispatcher;
 use crate::webhooks::signing::{EVENT_INVOICE_CREATED, EVENT_INVOICE_INVALID};
 
@@ -65,11 +66,14 @@ pub fn resolve_invoice_amount(
     Ok(grains)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn create_invoice(
     db: &SqlitePool,
     scruple: &dyn ScrupleGateway,
     event_bus: &CheckoutEventBus,
     webhooks: &WebhookDispatcher,
+    master_key: &[u8; 32],
+    store_locks: &StoreLocks,
     public_url: &str,
     store_id: &str,
     input: CreateInvoiceInput,
@@ -146,21 +150,23 @@ pub async fn create_invoice(
     let invoice_id = generate_invoice_id();
     let expires_at = repo::format_rfc3339(Utc::now() + Duration::seconds(expiry_secs));
 
-    let row = repo::create_invoice_atomic(
-        db,
-        NewInvoiceRequest {
-            id: invoice_id,
-            store_id: store.id.clone(),
-            order_id,
-            description,
-            amount_grains,
-            required_confirmations: store.required_confirmations,
-            metadata_json,
-            redirect_url,
-            expires_at,
-        },
-    )
-    .await?;
+    let new_req = NewInvoiceRequest {
+        id: invoice_id,
+        store_id: store.id.clone(),
+        order_id,
+        description,
+        amount_grains,
+        required_confirmations: store.required_confirmations,
+        metadata_json,
+        redirect_url,
+        expires_at,
+    };
+
+    let row = if store.wallet_mode == WalletMode::HotWallet.as_str() {
+        allocate_hot_wallet_invoice(db, scruple, master_key, store_locks, new_req).await?
+    } else {
+        repo::create_invoice_atomic(db, new_req).await?
+    };
 
     let resp = build_invoice_response(&row, Vec::new(), public_url);
     let network = scruple.current_network().await;

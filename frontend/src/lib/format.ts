@@ -113,6 +113,21 @@ export function formatDateTime(iso: string | null | undefined): string {
   });
 }
 
+export function formatUnixTimestamp(unixSecs: number | null | undefined): string {
+  if (unixSecs === null || unixSecs === undefined || !Number.isFinite(unixSecs) || unixSecs <= 0) {
+    return 'Pending';
+  }
+  const d = new Date(unixSecs * 1000);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
 export function formatRelativeTime(iso: string | null | undefined): string {
   if (!iso) return '—';
   const d = new Date(iso);

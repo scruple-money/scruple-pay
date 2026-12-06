@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::fmt;
 use std::path::PathBuf;
 
 use axum::extract::{Path, State};
@@ -21,20 +22,31 @@ use crate::auth::scopes::validate_scopes;
 use crate::auth::session::{
     attach_cookie, build_clear_session_cookie, build_session_cookie, SESSION_TTL_SECS,
 };
+use crate::auth::totp::{
+    build_otpauth_uri, generate_recovery_codes, generate_totp_secret, hash_recovery_code,
+    normalize_totp_code, verify_totp_now, TOTP_DIGITS, TOTP_ISSUER, TOTP_PERIOD_SECS,
+};
 use crate::core::dto::{
-    build_invoice_response, ApiKeyCreatedResponse, ApiKeyResponse, InvoiceCountsDto,
-    InvoiceResponse, NodeSettingsResponse, PoolHealthDto, StoreResponse, StoreStatsResponse,
-    UserResponse, WalletResponse, WebhookHealthDto,
+    build_invoice_response, ApiKeyCreatedResponse, ApiKeyResponse, GeneratedReceiveAddressResponse,
+    HotWalletCreateResponse, HotWalletImportResponse, InvoiceCountsDto, InvoiceResponse,
+    NodeSettingsResponse, PoolHealthDto, StoreResponse, StoreStatsResponse, TotpEnableResponse,
+    TotpSetupResponse, TotpStatusResponse, UserResponse, WalletBalanceResponse,
+    WalletFeeEstimateResponse, WalletReceiveResponse, WalletResponse, WalletSendResponse,
+    WalletTransactionsResponse, WebhookHealthDto,
 };
 use crate::core::invoice::invalidate_invoice;
+use crate::core::wallet::{self, SendHotWalletParams};
 use crate::db::repo::{self, CreateStoreParams, NewPoolAddress, UpdateStoreParams};
 use crate::error::{AppError, AppResult};
 use crate::scruple::address::parse_and_validate_address;
 use crate::types::{
     format_grains_as_xsl, NodeConnectionConfig, NodeMode, NodeStatus, ScrupleNetwork, WalletMode,
 };
+use zeroize::Zeroizing;
 
 const MIN_PASSWORD_LEN: usize = 12;
+const AUTH_CHALLENGE_TTL_SECS: i64 = 300;
+const AUTH_CHALLENGE_MAX_ATTEMPTS: i64 = 5;
 
 fn validate_email(email: &str) -> AppResult<String> {
     let trimmed = email.trim().to_ascii_lowercase();
@@ -266,12 +278,40 @@ pub async fn login(
         ));
     }
 
+    let ua = headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
+    let ip_str = ip.to_string();
+
+    if user.totp_enabled != 0 {
+        let challenge_token = generate_hex_token(32);
+        let token_hash = sha256_hex(&challenge_token);
+        let expires_at =
+            repo::format_rfc3339(Utc::now() + Duration::seconds(AUTH_CHALLENGE_TTL_SECS));
+
+        repo::create_auth_challenge(
+            &state.db,
+            &token_hash,
+            &user.id,
+            &expires_at,
+            Some(&ip_str),
+            ua,
+        )
+        .await?;
+
+        return Ok((
+            StatusCode::OK,
+            HeaderMap::new(),
+            Json(json!({
+                "requires_2fa": true,
+                "challenge_token": challenge_token,
+                "expires_in_secs": AUTH_CHALLENGE_TTL_SECS
+            })),
+        ));
+    }
+
     let raw_token = generate_hex_token(32);
     let token_hash = sha256_hex(&raw_token);
     let csrf_token = generate_hex_token(32);
     let expires_at = repo::format_rfc3339(Utc::now() + Duration::seconds(SESSION_TTL_SECS));
-    let ua = headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
-    let ip_str = ip.to_string();
 
     repo::create_session(
         &state.db,
@@ -294,8 +334,176 @@ pub async fn login(
         StatusCode::OK,
         resp_headers,
         Json(json!({
+            "requires_2fa": false,
             "user": UserResponse::from(user),
             "csrf_token": csrf_token
+        })),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Login2faRequest {
+    #[serde(default)]
+    pub challenge_token: String,
+    #[serde(default)]
+    pub code: String,
+}
+
+pub async fn login_2fa(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Json(req): Json<Login2faRequest>,
+) -> AppResult<impl IntoResponse> {
+    state.rate_limiters.auth.check(ip)?;
+
+    let challenge_raw = req.challenge_token.trim();
+    if challenge_raw.is_empty() {
+        return Err(AppError::unauthorized(
+            "AUTH_CHALLENGE_EXPIRED",
+            "Missing or expired 2FA login challenge",
+        ));
+    }
+
+    let challenge_hash = sha256_hex(challenge_raw);
+    let challenge = repo::get_auth_challenge(&state.db, &challenge_hash)
+        .await?
+        .ok_or_else(|| {
+            AppError::unauthorized(
+                "AUTH_CHALLENGE_EXPIRED",
+                "2FA login challenge is invalid or expired",
+            )
+        })?;
+
+    let expired = repo::parse_rfc3339(&challenge.expires_at)
+        .map(|exp| Utc::now() >= exp)
+        .unwrap_or(true);
+    if challenge.consumed_at.is_some()
+        || expired
+        || challenge.attempts >= AUTH_CHALLENGE_MAX_ATTEMPTS
+    {
+        return Err(AppError::unauthorized(
+            "AUTH_CHALLENGE_EXPIRED",
+            "2FA login challenge is expired or has exceeded maximum attempts",
+        ));
+    }
+
+    let code_trimmed = req.code.trim();
+    if code_trimmed.is_empty() {
+        return Err(AppError::bad_request(
+            "TOTP_REQUIRED",
+            "An authenticator or recovery code is required",
+        ));
+    }
+
+    let user = repo::get_user_by_id(&state.db, &challenge.user_id)
+        .await?
+        .filter(|u| u.is_active != 0 && u.totp_enabled != 0)
+        .ok_or_else(|| {
+            AppError::unauthorized(
+                "AUTH_CHALLENGE_EXPIRED",
+                "2FA login challenge is no longer valid",
+            )
+        })?;
+
+    // Atomically reserve one of the 5 allowed attempt slots BEFORE verifying TOTP or
+    // consuming a single-use recovery code (eliminates TOCTOU races on `attempts < 5`).
+    let attempt_reserved =
+        repo::reserve_auth_challenge_attempt_atomic(&state.db, &challenge_hash).await?;
+    if !attempt_reserved {
+        return Err(AppError::unauthorized(
+            "AUTH_CHALLENGE_EXPIRED",
+            "2FA login challenge is expired or has exceeded maximum attempts",
+        ));
+    }
+
+    let used_recovery_code = if let Some(digits) = normalize_totp_code(code_trimmed) {
+        let enc_secret = user
+            .totp_secret_enc
+            .as_deref()
+            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("totp_enabled user missing secret")))?;
+        let secret = Zeroizing::new(
+            decrypt_secret(&state.config.master_key, enc_secret).map_err(AppError::Internal)?,
+        );
+        let matched = verify_totp_now(&secret, &digits);
+        let ok = match matched {
+            Some(step) => repo::claim_totp_step_atomic(&state.db, &user.id, step).await?,
+            None => false,
+        };
+        if !ok {
+            return Err(AppError::unauthorized(
+                "TOTP_INVALID",
+                "Invalid or already used authenticator code",
+            ));
+        }
+        false
+    } else {
+        let recovery_hash = hash_recovery_code(&user.id, code_trimmed);
+        let consumed =
+            repo::consume_recovery_code_atomic(&state.db, &user.id, &recovery_hash).await?;
+        if !consumed {
+            return Err(AppError::unauthorized(
+                "TOTP_INVALID",
+                "Invalid authenticator or recovery code",
+            ));
+        }
+        true
+    };
+
+    let challenge_consumed =
+        repo::consume_auth_challenge_atomic(&state.db, &challenge_hash).await?;
+    if !challenge_consumed {
+        return Err(AppError::unauthorized(
+            "AUTH_CHALLENGE_EXPIRED",
+            "2FA login challenge was already used or expired",
+        ));
+    }
+
+    let raw_token = generate_hex_token(32);
+    let token_hash = sha256_hex(&raw_token);
+    let csrf_token = generate_hex_token(32);
+    let expires_at = repo::format_rfc3339(Utc::now() + Duration::seconds(SESSION_TTL_SECS));
+    let ua = headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
+    let ip_str = ip.to_string();
+
+    repo::create_session(
+        &state.db,
+        &token_hash,
+        &user.id,
+        &csrf_token,
+        &expires_at,
+        Some(&ip_str),
+        ua,
+    )
+    .await?;
+
+    let remaining_recovery_codes =
+        repo::count_remaining_recovery_codes(&state.db, &user.id).await?;
+
+    let _ = repo::insert_audit_log(
+        &state.db,
+        Some(&user.id),
+        None,
+        "auth.login_2fa",
+        &json!({ "used_recovery_code": used_recovery_code }).to_string(),
+        Some(&ip_str),
+    )
+    .await;
+
+    let mut resp_headers = HeaderMap::new();
+    attach_cookie(
+        &mut resp_headers,
+        build_session_cookie(&raw_token, state.config.secure_cookies),
+    );
+
+    Ok((
+        StatusCode::OK,
+        resp_headers,
+        Json(json!({
+            "user": UserResponse::from(user),
+            "csrf_token": csrf_token,
+            "used_recovery_code": used_recovery_code,
+            "remaining_recovery_codes": remaining_recovery_codes
         })),
     ))
 }
@@ -313,11 +521,309 @@ pub async fn logout(
     Ok((StatusCode::OK, resp_headers, Json(json!({ "ok": true }))))
 }
 
-pub async fn auth_me(session: AdminSession) -> Json<Value> {
-    Json(json!({
+pub async fn auth_me(
+    State(state): State<AppState>,
+    session: AdminSession,
+) -> AppResult<Json<Value>> {
+    let is_admin = session.is_global_admin();
+    let stores_rows = repo::list_stores_for_user(&state.db, &session.user.id, is_admin).await?;
+    let mut stores = Vec::with_capacity(stores_rows.len());
+    for s in stores_rows {
+        let counts = repo::get_address_pool_counts(&state.db, &s.id).await?;
+        stores.push(StoreResponse::from_row(s, &counts));
+    }
+    let recovery_codes_remaining =
+        repo::count_remaining_recovery_codes(&state.db, &session.user.id).await?;
+
+    Ok(Json(json!({
         "user": UserResponse::from(session.user),
-        "csrf_token": session.session.csrf_token
+        "csrf_token": session.session.csrf_token,
+        "stores": stores,
+        "recovery_codes_remaining": recovery_codes_remaining
+    })))
+}
+
+// ============================================================================
+// Account Security: TOTP 2FA Management (Architecture Section 11.3)
+// ============================================================================
+
+pub async fn get_account_2fa(
+    State(state): State<AppState>,
+    session: AdminSession,
+) -> AppResult<Json<TotpStatusResponse>> {
+    let user = repo::get_user_by_id(&state.db, &session.user.id)
+        .await?
+        .ok_or_else(|| AppError::unauthorized("UNAUTHORIZED", "User not found"))?;
+    let remaining_recovery_codes =
+        repo::count_remaining_recovery_codes(&state.db, &user.id).await?;
+
+    Ok(Json(TotpStatusResponse {
+        totp_enabled: user.totp_enabled != 0,
+        totp_enabled_at: user.totp_enabled_at,
+        remaining_recovery_codes,
+        has_pending_setup: user.totp_pending_secret_enc.is_some(),
     }))
+}
+
+pub async fn setup_account_2fa(
+    State(state): State<AppState>,
+    session: AdminSession,
+) -> AppResult<Json<TotpSetupResponse>> {
+    let user = repo::get_user_by_id(&state.db, &session.user.id)
+        .await?
+        .ok_or_else(|| AppError::unauthorized("UNAUTHORIZED", "User not found"))?;
+    if user.totp_enabled != 0 {
+        return Err(AppError::conflict(
+            "TOTP_ALREADY_ENABLED",
+            "Two-factor authentication is already enabled on this account",
+        ));
+    }
+
+    let secret = generate_totp_secret();
+    let enc = encrypt_secret(&state.config.master_key, &secret).map_err(AppError::Internal)?;
+    repo::set_user_totp_pending_secret(&state.db, &user.id, &enc).await?;
+
+    let otpauth_uri = build_otpauth_uri(&user.email, &secret);
+
+    Ok(Json(TotpSetupResponse {
+        secret_base32: secret.to_string(),
+        otpauth_uri,
+        issuer: TOTP_ISSUER.to_string(),
+        account: user.email,
+        digits: TOTP_DIGITS,
+        period_secs: TOTP_PERIOD_SECS,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Enable2faRequest {
+    #[serde(default)]
+    pub code: String,
+}
+
+pub async fn enable_account_2fa(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    session: AdminSession,
+    Json(req): Json<Enable2faRequest>,
+) -> AppResult<Json<TotpEnableResponse>> {
+    state.rate_limiters.totp.check(ip)?;
+    let user = repo::get_user_by_id(&state.db, &session.user.id)
+        .await?
+        .ok_or_else(|| AppError::unauthorized("UNAUTHORIZED", "User not found"))?;
+    if user.totp_enabled != 0 {
+        return Err(AppError::conflict(
+            "TOTP_ALREADY_ENABLED",
+            "Two-factor authentication is already enabled on this account",
+        ));
+    }
+    let pending_enc = user.totp_pending_secret_enc.as_deref().ok_or_else(|| {
+        AppError::bad_request(
+            "TOTP_NOT_PENDING",
+            "No pending 2FA setup found; start setup first",
+        )
+    })?;
+
+    let digits = normalize_totp_code(&req.code).ok_or_else(|| {
+        AppError::bad_request(
+            "TOTP_REQUIRED",
+            "A valid 6-digit authenticator code is required",
+        )
+    })?;
+
+    let pending_secret = Zeroizing::new(
+        decrypt_secret(&state.config.master_key, pending_enc).map_err(AppError::Internal)?,
+    );
+    let matched_step = verify_totp_now(&pending_secret, &digits).ok_or_else(|| {
+        AppError::unauthorized(
+            "TOTP_INVALID",
+            "Invalid authenticator code; verify your device clock and try again",
+        )
+    })?;
+
+    let recovery_codes = generate_recovery_codes();
+    let hashes: Vec<String> = recovery_codes
+        .iter()
+        .map(|c| hash_recovery_code(&user.id, c))
+        .collect();
+
+    repo::enable_user_totp_atomic(&state.db, &user.id, matched_step, &hashes).await?;
+
+    let ip_str = ip.to_string();
+    let _ = repo::insert_audit_log(
+        &state.db,
+        Some(&user.id),
+        None,
+        "account.2fa_enabled",
+        "{}",
+        Some(&ip_str),
+    )
+    .await;
+
+    Ok(Json(TotpEnableResponse {
+        totp_enabled: true,
+        recovery_codes,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct PasswordAndCodeRequest {
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub code: String,
+}
+
+impl fmt::Debug for PasswordAndCodeRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswordAndCodeRequest")
+            .field("password", &"[REDACTED]")
+            .field("code", &"[REDACTED]")
+            .finish()
+    }
+}
+
+pub async fn disable_account_2fa(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    session: AdminSession,
+    Json(req): Json<PasswordAndCodeRequest>,
+) -> AppResult<Json<Value>> {
+    state.rate_limiters.totp.check(ip)?;
+    let user = repo::get_user_by_id(&state.db, &session.user.id)
+        .await?
+        .ok_or_else(|| AppError::unauthorized("UNAUTHORIZED", "User not found"))?;
+    if user.totp_enabled == 0 {
+        return Err(AppError::bad_request(
+            "TOTP_NOT_ENABLED",
+            "Two-factor authentication is not enabled on this account",
+        ));
+    }
+
+    if !verify_password(&req.password, &user.password_hash) {
+        return Err(AppError::unauthorized(
+            "INVALID_CREDENTIALS",
+            "Current password is incorrect",
+        ));
+    }
+
+    let code_trimmed = req.code.trim();
+    if code_trimmed.is_empty() {
+        return Err(AppError::bad_request(
+            "TOTP_REQUIRED",
+            "A valid authenticator or recovery code is required",
+        ));
+    }
+
+    let valid = if let Some(digits) = normalize_totp_code(code_trimmed) {
+        let enc_secret = user
+            .totp_secret_enc
+            .as_deref()
+            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("totp_enabled user missing secret")))?;
+        let secret = Zeroizing::new(
+            decrypt_secret(&state.config.master_key, enc_secret).map_err(AppError::Internal)?,
+        );
+        match verify_totp_now(&secret, &digits) {
+            Some(step) => repo::claim_totp_step_atomic(&state.db, &user.id, step).await?,
+            None => false,
+        }
+    } else {
+        let recovery_hash = hash_recovery_code(&user.id, code_trimmed);
+        repo::consume_recovery_code_atomic(&state.db, &user.id, &recovery_hash).await?
+    };
+
+    if !valid {
+        return Err(AppError::unauthorized(
+            "TOTP_INVALID",
+            "Invalid or already used authenticator/recovery code",
+        ));
+    }
+
+    repo::disable_user_totp_atomic(&state.db, &user.id).await?;
+
+    let ip_str = ip.to_string();
+    let _ = repo::insert_audit_log(
+        &state.db,
+        Some(&user.id),
+        None,
+        "account.2fa_disabled",
+        "{}",
+        Some(&ip_str),
+    )
+    .await;
+
+    Ok(Json(json!({ "totp_enabled": false })))
+}
+
+pub async fn regenerate_recovery_codes(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    session: AdminSession,
+    Json(req): Json<PasswordAndCodeRequest>,
+) -> AppResult<Json<Value>> {
+    state.rate_limiters.totp.check(ip)?;
+    let user = repo::get_user_by_id(&state.db, &session.user.id)
+        .await?
+        .ok_or_else(|| AppError::unauthorized("UNAUTHORIZED", "User not found"))?;
+    if user.totp_enabled == 0 {
+        return Err(AppError::bad_request(
+            "TOTP_NOT_ENABLED",
+            "Two-factor authentication is not enabled on this account",
+        ));
+    }
+
+    if !verify_password(&req.password, &user.password_hash) {
+        return Err(AppError::unauthorized(
+            "INVALID_CREDENTIALS",
+            "Current password is incorrect",
+        ));
+    }
+
+    let digits = normalize_totp_code(&req.code).ok_or_else(|| {
+        AppError::bad_request(
+            "TOTP_REQUIRED",
+            "A live 6-digit authenticator code is required to regenerate recovery codes",
+        )
+    })?;
+
+    let enc_secret = user
+        .totp_secret_enc
+        .as_deref()
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("totp_enabled user missing secret")))?;
+    let secret = Zeroizing::new(
+        decrypt_secret(&state.config.master_key, enc_secret).map_err(AppError::Internal)?,
+    );
+    let matched_step = verify_totp_now(&secret, &digits).ok_or_else(|| {
+        AppError::unauthorized("TOTP_INVALID", "Invalid authenticator code")
+    })?;
+
+    let claimed = repo::claim_totp_step_atomic(&state.db, &user.id, matched_step).await?;
+    if !claimed {
+        return Err(AppError::unauthorized(
+            "TOTP_INVALID",
+            "Authenticator code has already been used; wait for the next 30-second code",
+        ));
+    }
+
+    let recovery_codes = generate_recovery_codes();
+    let hashes: Vec<String> = recovery_codes
+        .iter()
+        .map(|c| hash_recovery_code(&user.id, c))
+        .collect();
+    repo::replace_recovery_codes_atomic(&state.db, &user.id, &hashes).await?;
+
+    let ip_str = ip.to_string();
+    let _ = repo::insert_audit_log(
+        &state.db,
+        Some(&user.id),
+        None,
+        "account.2fa_recovery_codes_regenerated",
+        "{}",
+        Some(&ip_str),
+    )
+    .await;
+
+    Ok(Json(json!({ "recovery_codes": recovery_codes })))
 }
 
 // ============================================================================
@@ -879,8 +1385,29 @@ pub async fn admin_invalidate_invoice(
 }
 
 // ============================================================================
-// Watch-Only Wallet Management
+// Wallet Management (Watch-Only & Optional Hot Wallet)
 // ============================================================================
+
+async fn build_wallet_response(state: &AppState, store_id: &str) -> AppResult<WalletResponse> {
+    let store = repo::get_store_by_id(&state.db, store_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("STORE_NOT_FOUND", "Store not found"))?;
+    let counts = repo::get_address_pool_counts(&state.db, store_id).await?;
+    let addresses = repo::list_store_addresses(&state.db, store_id, 200).await?;
+    let hot_wallet = repo::get_store_hot_wallet(&state.db, store_id).await?;
+    let hot_wallet_address_count = if hot_wallet.is_some() {
+        repo::count_hot_wallet_addresses(&state.db, store_id).await?
+    } else {
+        0
+    };
+    Ok(WalletResponse::build(
+        &store,
+        &counts,
+        addresses,
+        hot_wallet.as_ref(),
+        hot_wallet_address_count,
+    ))
+}
 
 pub async fn get_wallet(
     State(state): State<AppState>,
@@ -888,12 +1415,7 @@ pub async fn get_wallet(
     Path(store_id): Path<String>,
 ) -> AppResult<Json<WalletResponse>> {
     require_store_access(&state.db, &session, &store_id, StoreRole::Viewer).await?;
-    let store = repo::get_store_by_id(&state.db, &store_id)
-        .await?
-        .ok_or_else(|| AppError::not_found("STORE_NOT_FOUND", "Store not found"))?;
-    let counts = repo::get_address_pool_counts(&state.db, &store_id).await?;
-    let addresses = repo::list_store_addresses(&state.db, &store_id, 200).await?;
-    Ok(Json(WalletResponse::build(&store, &counts, addresses)))
+    Ok(Json(build_wallet_response(&state, &store_id).await?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -909,7 +1431,7 @@ pub async fn update_wallet(
     Path(store_id): Path<String>,
     Json(req): Json<UpdateWalletRequest>,
 ) -> AppResult<Json<WalletResponse>> {
-    require_store_access(&state.db, &session, &store_id, StoreRole::Manager).await?;
+    require_store_access(&state.db, &session, &store_id, StoreRole::Owner).await?;
 
     let mode: WalletMode = req
         .wallet_mode
@@ -923,6 +1445,17 @@ pub async fn update_wallet(
                 "low_pool_threshold must be between 0 and 100000",
             ));
         }
+    }
+
+    if mode == WalletMode::HotWallet
+        && repo::get_store_hot_wallet(&state.db, &store_id)
+            .await?
+            .is_none()
+    {
+        return Err(AppError::bad_request(
+            "HOT_WALLET_NOT_INITIALIZED",
+            "Create or import a hot wallet before switching wallet_mode to 'hot_wallet'",
+        ));
     }
 
     let network = state.scruple.current_network().await;
@@ -975,7 +1508,7 @@ pub async fn update_wallet(
         }
     };
 
-    let updated = repo::update_store_wallet(
+    repo::update_store_wallet(
         &state.db,
         &store_id,
         mode,
@@ -986,9 +1519,274 @@ pub async fn update_wallet(
     )
     .await?;
 
-    let counts = repo::get_address_pool_counts(&state.db, &store_id).await?;
-    let addresses = repo::list_store_addresses(&state.db, &store_id, 200).await?;
-    Ok(Json(WalletResponse::build(&updated, &counts, addresses)))
+    Ok(Json(build_wallet_response(&state, &store_id).await?))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CreateHotWalletRequest {
+    pub activate: Option<bool>,
+}
+
+pub async fn create_hot_wallet(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+    body: Option<Json<CreateHotWalletRequest>>,
+) -> AppResult<(StatusCode, Json<HotWalletCreateResponse>)> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Owner).await?;
+    let activate = body.and_then(|Json(b)| b.activate).unwrap_or(true);
+    let ip_str = ip.to_string();
+
+    let resp = wallet::create_hot_wallet(
+        &state.db,
+        state.scruple.as_ref(),
+        &state.config.master_key,
+        &state.store_locks,
+        &store_id,
+        &session.user.id,
+        activate,
+        Some(&ip_str),
+    )
+    .await?;
+
+    Ok((StatusCode::CREATED, Json(resp)))
+}
+
+#[derive(Deserialize)]
+pub struct ImportHotWalletRequest {
+    pub mnemonic: String,
+    pub activate: Option<bool>,
+    pub gap_limit: Option<usize>,
+}
+
+impl fmt::Debug for ImportHotWalletRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImportHotWalletRequest")
+            .field("mnemonic", &"[REDACTED]")
+            .field("activate", &self.activate)
+            .field("gap_limit", &self.gap_limit)
+            .finish()
+    }
+}
+
+pub async fn import_hot_wallet(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+    Json(req): Json<ImportHotWalletRequest>,
+) -> AppResult<(StatusCode, Json<HotWalletImportResponse>)> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Owner).await?;
+    let activate = req.activate.unwrap_or(true);
+    let gap_limit = req.gap_limit.unwrap_or(20);
+    let ip_str = ip.to_string();
+
+    let resp = wallet::import_hot_wallet(
+        &state.db,
+        state.scruple.as_ref(),
+        &state.config.master_key,
+        &state.store_locks,
+        &store_id,
+        &session.user.id,
+        &req.mnemonic,
+        activate,
+        gap_limit,
+        Some(&ip_str),
+    )
+    .await?;
+
+    Ok((StatusCode::CREATED, Json(resp)))
+}
+
+pub async fn confirm_hot_wallet_backup(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+) -> AppResult<Json<Value>> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Owner).await?;
+    let row = repo::confirm_hot_wallet_backup(&state.db, &store_id).await?;
+    Ok(Json(json!({
+        "mnemonic_backed_up": row.mnemonic_backed_up != 0
+    })))
+}
+
+pub async fn get_wallet_balance(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+) -> AppResult<Json<WalletBalanceResponse>> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Viewer).await?;
+    let resp = wallet::get_wallet_balance(&state.db, state.scruple.as_ref(), &store_id).await?;
+    Ok(Json(resp))
+}
+
+pub async fn get_wallet_receive(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+) -> AppResult<Json<WalletReceiveResponse>> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Viewer).await?;
+    let resp = wallet::get_wallet_receive(&state.db, &store_id).await?;
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct GenerateReceiveRequest {
+    pub label: Option<String>,
+}
+
+pub async fn generate_wallet_receive(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+    body: Option<Json<GenerateReceiveRequest>>,
+) -> AppResult<(StatusCode, Json<GeneratedReceiveAddressResponse>)> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Owner).await?;
+    let label = body.and_then(|Json(b)| b.label);
+    let resp = wallet::generate_hot_receive_address(
+        &state.db,
+        state.scruple.as_ref(),
+        &state.config.master_key,
+        &state.store_locks,
+        &store_id,
+        label,
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(resp)))
+}
+
+pub async fn get_wallet_transactions(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+) -> AppResult<Json<WalletTransactionsResponse>> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Viewer).await?;
+    let resp =
+        wallet::get_wallet_transactions(&state.db, state.scruple.as_ref(), &store_id).await?;
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EstimateWalletFeeRequest {
+    pub recipient_address: String,
+    pub amount_grains: Option<u64>,
+    pub amount_xsl: Option<String>,
+    #[serde(default)]
+    pub send_max: bool,
+    pub fee_rate_grains_per_byte: Option<u64>,
+}
+
+pub async fn estimate_wallet_fee(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+    Json(req): Json<EstimateWalletFeeRequest>,
+) -> AppResult<Json<WalletFeeEstimateResponse>> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Viewer).await?;
+    let resp = wallet::estimate_wallet_fee(
+        &state.db,
+        state.scruple.as_ref(),
+        &store_id,
+        &req.recipient_address,
+        req.amount_grains,
+        req.amount_xsl.as_deref(),
+        req.send_max,
+        req.fee_rate_grains_per_byte,
+    )
+    .await?;
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SendWalletRequest {
+    pub recipient_address: String,
+    pub amount_grains: Option<u64>,
+    pub amount_xsl: Option<String>,
+    #[serde(default)]
+    pub send_max: bool,
+    pub fee_rate_grains_per_byte: Option<u64>,
+    #[serde(default)]
+    pub fast_fluff: bool,
+    pub note: Option<String>,
+    #[serde(default)]
+    pub totp_code: String,
+}
+
+pub async fn send_wallet_funds(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+    Json(req): Json<SendWalletRequest>,
+) -> AppResult<(StatusCode, Json<WalletSendResponse>)> {
+    state.rate_limiters.totp.check(ip)?;
+
+    // 1. Store owner (or global admin) ONLY.
+    require_store_access(&state.db, &session, &store_id, StoreRole::Owner).await?;
+
+    // 2. Mandatory 2FA setup check (reload fresh user row).
+    let user = repo::get_user_by_id(&state.db, &session.user.id)
+        .await?
+        .ok_or_else(|| AppError::unauthorized("UNAUTHORIZED", "User not found"))?;
+    if user.totp_enabled == 0 {
+        return Err(AppError::forbidden(
+            "TOTP_SETUP_REQUIRED",
+            "Enable 2FA in Account Security before sending funds",
+        ));
+    }
+
+    // 3. Strictly require a live, non-replayed 6-digit TOTP code (recovery codes are NEVER accepted).
+    let digits = normalize_totp_code(&req.totp_code).ok_or_else(|| {
+        AppError::bad_request(
+            "TOTP_REQUIRED",
+            "A live 6-digit authenticator code is required to send funds",
+        )
+    })?;
+    let enc_secret = user
+        .totp_secret_enc
+        .as_deref()
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("totp_enabled user missing secret")))?;
+    let secret = Zeroizing::new(
+        decrypt_secret(&state.config.master_key, enc_secret).map_err(AppError::Internal)?,
+    );
+    let matched_step = verify_totp_now(&secret, &digits).ok_or_else(|| {
+        AppError::unauthorized("TOTP_INVALID", "Invalid authenticator code")
+    })?;
+    if user
+        .totp_last_used_step
+        .is_some_and(|last| matched_step <= last)
+    {
+        return Err(AppError::unauthorized(
+            "TOTP_INVALID",
+            "Authenticator code has already been used; wait for the next 30-second code",
+        ));
+    }
+
+    // 4. Execute serialized UTXO selection, atomic TOTP step claim, SQIsign signing, and broadcast.
+    let ip_str = ip.to_string();
+    let resp = wallet::send_hot_wallet_funds(
+        &state.db,
+        state.scruple.as_ref(),
+        &state.config.master_key,
+        &state.store_locks,
+        SendHotWalletParams {
+            store_id: &store_id,
+            actor_user_id: &user.id,
+            totp_matched_step: matched_step,
+            recipient_address: &req.recipient_address,
+            amount_grains: req.amount_grains,
+            amount_xsl: req.amount_xsl.as_deref(),
+            send_max: req.send_max,
+            fee_rate_grains_per_byte: req.fee_rate_grains_per_byte,
+            fast_fluff: req.fast_fluff,
+            note: req.note,
+            ip_address: Some(&ip_str),
+        },
+    )
+    .await?;
+
+    Ok((StatusCode::CREATED, Json(resp)))
 }
 
 #[derive(Debug, Deserialize)]

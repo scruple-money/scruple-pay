@@ -105,7 +105,7 @@ pub async fn openapi_json(State(state): State<AppState>) -> Json<Value> {
         "info": {
             "title": "ScruplePay API",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "Self-hosted non-custodial checkout and payment processing API for Scruple (XSL / ℈)."
+            "description": "Self-hosted checkout and payment processing API for Scruple (XSL / ℈). Supports watch-only address pools, static/multisig addresses, and optional per-store SQIsign HD hot wallets (fund sending is restricted to Admin sessions with mandatory TOTP 2FA and is never exposed over Merchant API keys or MCP)."
         },
         "servers": [
             { "url": state.config.public_url }
@@ -206,7 +206,7 @@ pub async fn openapi_json(State(state): State<AppState>) -> Json<Value> {
             },
             "/api/v1/stores/{store_id}": {
                 "get": {
-                    "summary": "Get store metadata and watch-only pool summary",
+                    "summary": "Get store metadata and wallet mode summary (address_pool, static_address, or hot_wallet)",
                     "security": [{ "BearerAuth": [] }],
                     "parameters": [{ "name": "store_id", "in": "path", "required": true, "schema": { "type": "string" } }],
                     "responses": { "200": { "description": "Store metadata" } }

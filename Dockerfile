@@ -17,15 +17,21 @@ FROM rust:1-bookworm AS backend-builder
 WORKDIR /app
 
 # Cache dependency compilation using workspace manifests + minimal stubs
+# (`sqisign-rs 0.6.1` is pure Rust with `build = false`; `blake3` and bundled SQLite
+# compile with the C toolchain already included in `rust:1-bookworm`.)
 COPY Cargo.toml Cargo.lock ./
 COPY backend/Cargo.toml backend/Cargo.toml
 RUN mkdir -p backend/src \
     && printf 'pub fn _stub() {}\n' > backend/src/lib.rs \
     && printf 'fn main() {}\n' > backend/src/main.rs \
     && cargo build --release --locked --bin scruplepay \
-    && rm -rf backend/src
+    && rm -rf backend/src \
+        target/release/.fingerprint/scruplepay-* \
+        target/release/deps/scruplepay-* \
+        target/release/deps/libscruplepay-* \
+        target/release/scruplepay
 
-# Build actual backend binary with embedded SQLite migrations
+# Build actual backend binary with embedded SQLite migrations (`backend/migrations/*.sql`)
 COPY backend/ backend/
 RUN touch backend/src/lib.rs backend/src/main.rs \
     && cargo build --release --locked --bin scruplepay

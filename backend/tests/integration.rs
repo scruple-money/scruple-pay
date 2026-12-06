@@ -16,6 +16,7 @@ use tokio::net::TcpListener;
 use tower::ServiceExt;
 
 use scruplepay::api::{build_router, AppState};
+use scruplepay::auth::totp::{compute_totp_code, current_time_step, decode_totp_secret};
 use scruplepay::config::AppConfig;
 use scruplepay::core::watcher::PaymentWatcher;
 use scruplepay::db::{init_pool, repo};
@@ -24,7 +25,7 @@ use scruplepay::scruple::address::format_bech32m_address;
 use scruplepay::traits::ScrupleGateway;
 use scruplepay::types::{
     AddressHistoryItem, AddressHistoryOutput, DoubleSpendProof, MempoolStats, NodeConnectionConfig,
-    NodeMode, NodeStatus, NodeUtxo, ScrupleNetwork, SubmitTxResult, ADDR_VERSION_V1,
+    NodeMode, NodeStatus, NodeUtxo, Outpoint, ScrupleNetwork, SubmitTxResult, ADDR_VERSION_V1,
     ADDR_VERSION_V2, MIN_RELAY_FEE_PER_BYTE,
 };
 use scruplepay::webhooks::signing::verify_webhook_signature;
@@ -34,6 +35,8 @@ struct MockGatewayState {
     seen_hashes: HashSet<String>,
     history: Vec<AddressHistoryItem>,
     dsproofs: Vec<DoubleSpendProof>,
+    utxos: Vec<NodeUtxo>,
+    submitted_txs: Vec<(String, bool)>,
     height: u64,
 }
 
@@ -55,6 +58,8 @@ impl MockScrupleGateway {
                 seen_hashes: HashSet::new(),
                 history: Vec::new(),
                 dsproofs: Vec::new(),
+                utxos: Vec::new(),
+                submitted_txs: Vec::new(),
                 height: 100,
             }),
         }
@@ -74,6 +79,14 @@ impl MockScrupleGateway {
 
     fn set_dsproofs(&self, proofs: Vec<DoubleSpendProof>) {
         self.inner.lock().unwrap().dsproofs = proofs;
+    }
+
+    fn set_utxos(&self, utxos: Vec<NodeUtxo>) {
+        self.inner.lock().unwrap().utxos = utxos;
+    }
+
+    fn submitted_txs(&self) -> Vec<(String, bool)> {
+        self.inner.lock().unwrap().submitted_txs.clone()
     }
 }
 
@@ -151,8 +164,17 @@ impl ScrupleGateway for MockScrupleGateway {
         Ok(self.inner.lock().unwrap().dsproofs.clone())
     }
 
-    async fn utxos(&self, _addr_hashes: &[String]) -> AppResult<Vec<NodeUtxo>> {
-        Ok(Vec::new())
+    async fn utxos(&self, addr_hashes: &[String]) -> AppResult<Vec<NodeUtxo>> {
+        let wanted: HashSet<String> = addr_hashes
+            .iter()
+            .map(|h| h.to_ascii_lowercase())
+            .collect();
+        let g = self.inner.lock().unwrap();
+        Ok(g.utxos
+            .iter()
+            .filter(|u| wanted.contains(&u.addr_hash.to_ascii_lowercase()))
+            .cloned()
+            .collect())
     }
 
     async fn mempool_fee_rate(&self) -> AppResult<MempoolStats> {
@@ -165,8 +187,13 @@ impl ScrupleGateway for MockScrupleGateway {
     }
 
     async fn submit_tx(&self, tx_hex: &str, fast_fluff: bool) -> AppResult<SubmitTxResult> {
+        self.inner
+            .lock()
+            .unwrap()
+            .submitted_txs
+            .push((tx_hex.to_string(), fast_fluff));
         Ok(SubmitTxResult {
-            txid: "bb".repeat(32),
+            txid: String::new(), // lets wallet service preserve exact canonical txid from tx builder
             fee: (tx_hex.len() / 2) as u64,
             bytes: tx_hex.len() / 2,
             fast_fluff,
@@ -1701,4 +1728,1007 @@ async fn test_security_audit_regressions_tolerance_reorg_and_concurrent_setup() 
     assert_eq!(chk_after_reorg["received_grains"], 0);
     assert_eq!(chk_after_reorg["confirmed_grains"], 0);
     assert_eq!(chk_after_reorg["payments"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn test_totp_2fa_full_lifecycle_replay_protection_and_recovery_codes() {
+    let h = TestHarness::new(false).await;
+    let (cookie, csrf, _store_id) = h.bootstrap_admin().await;
+
+    // 1. Initial 2FA status is disabled
+    let (status, _, status_body) = h
+        .send(
+            Request::builder()
+                .uri("/api/admin/account/2fa")
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status_body["totp_enabled"], false);
+    assert_eq!(status_body["remaining_recovery_codes"], 0);
+    assert_eq!(status_body["has_pending_setup"], false);
+
+    // Enabling before setup fails with 400 TOTP_NOT_PENDING
+    let (status, _, err) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/account/2fa/enable")
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "code": "123456" }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "TOTP_NOT_PENDING");
+
+    // 2. Start 2FA setup
+    let (status, _, setup_body) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/account/2fa/setup")
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "2fa setup failed: {setup_body}");
+    let secret_b32 = setup_body["secret_base32"].as_str().unwrap().to_string();
+    let otpauth_uri = setup_body["otpauth_uri"].as_str().unwrap();
+    assert!(otpauth_uri.starts_with("otpauth://totp/ScruplePay:admin@example.com?secret="));
+    assert_eq!(setup_body["digits"], 6);
+    assert_eq!(setup_body["period_secs"], 30);
+
+    // Wrong 6-digit code fails with 401 TOTP_INVALID
+    let secret_bytes = decode_totp_secret(&secret_b32).unwrap();
+    let step_now = current_time_step();
+    let code_now = compute_totp_code(&secret_bytes, step_now).unwrap();
+    let bad_code = if code_now == "000000" { "999999" } else { "000000" };
+
+    let (status, _, err) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/account/2fa/enable")
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "code": bad_code }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(err["error"]["code"], "TOTP_INVALID");
+
+    // 3. Confirm 2FA with valid current TOTP code -> returns 10 recovery codes ONCE
+    let (status, _, enable_body) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/account/2fa/enable")
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "code": code_now }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "2fa enable failed: {enable_body}");
+    assert_eq!(enable_body["totp_enabled"], true);
+    let recovery_codes: Vec<String> = enable_body["recovery_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(recovery_codes.len(), 10);
+
+    // /api/admin/auth/me reflects totp_enabled = true and recovery_codes_remaining = 10
+    let (status, _, me_body) = h
+        .send(
+            Request::builder()
+                .uri("/api/admin/auth/me")
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me_body["user"]["totp_enabled"], true);
+    assert_eq!(me_body["recovery_codes_remaining"], 10);
+
+    // Calling setup when already enabled -> 409 TOTP_ALREADY_ENABLED
+    let (status, _, err) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/account/2fa/setup")
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(err["error"]["code"], "TOTP_ALREADY_ENABLED");
+
+    // 4. Login now issues 2FA challenge with NO session cookie
+    let (status, login_headers, login_body) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/auth/login")
+                .header("x-forwarded-for", "198.51.100.1")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "email": "admin@example.com",
+                        "password": "super-secure-password-123"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(login_body["requires_2fa"], true);
+    assert_eq!(login_body["expires_in_secs"], 300);
+    assert!(
+        extract_cookie_pair(&login_headers).is_none(),
+        "2FA-enabled login must NOT set session cookie before 2FA verification"
+    );
+    let challenge1 = login_body["challenge_token"].as_str().unwrap().to_string();
+
+    // 5. Anti-replay: re-submitting `code_now` (same step as enable) MUST be rejected!
+    let (status, _, err) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/auth/login/2fa")
+                .header("x-forwarded-for", "198.51.100.1")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "challenge_token": challenge1, "code": code_now }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(err["error"]["code"], "TOTP_INVALID");
+
+    // 6. Submitting step_now + 1 (within ±1 drift window) succeeds and sets session cookie!
+    let code_next = compute_totp_code(&secret_bytes, step_now + 1).unwrap();
+    let (status, login2fa_headers, login2fa_body) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/auth/login/2fa")
+                .header("x-forwarded-for", "198.51.100.1")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "challenge_token": challenge1, "code": code_next }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "login/2fa failed: {login2fa_body}");
+    assert!(extract_cookie_pair(&login2fa_headers).is_some());
+    assert_eq!(login2fa_body["used_recovery_code"], false);
+    assert_eq!(login2fa_body["remaining_recovery_codes"], 10);
+
+    // Reusing the same challenge token fails with 401 AUTH_CHALLENGE_EXPIRED
+    let (status, _, err) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/auth/login/2fa")
+                .header("x-forwarded-for", "198.51.100.1")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "challenge_token": challenge1, "code": code_next }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(err["error"]["code"], "AUTH_CHALLENGE_EXPIRED");
+
+    // 7. Recovery code login succeeds once and cannot be reused
+    let (_, _, login2) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/auth/login")
+                .header("x-forwarded-for", "198.51.100.2")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "email": "admin@example.com",
+                        "password": "super-secure-password-123"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    let challenge2 = login2["challenge_token"].as_str().unwrap().to_string();
+
+    let (status, rc_headers, rc_body) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/auth/login/2fa")
+                .header("x-forwarded-for", "198.51.100.2")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "challenge_token": challenge2,
+                        "code": recovery_codes[0].to_lowercase()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "recovery code login failed: {rc_body}");
+    assert!(extract_cookie_pair(&rc_headers).is_some());
+    assert_eq!(rc_body["used_recovery_code"], true);
+    assert_eq!(rc_body["remaining_recovery_codes"], 9);
+
+    // Reusing the same recovery code on a new challenge MUST fail (attempt 1 of 5)
+    let (_, _, login3) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/auth/login")
+                .header("x-forwarded-for", "198.51.100.3")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "email": "admin@example.com",
+                        "password": "super-secure-password-123"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    let challenge3 = login3["challenge_token"].as_str().unwrap().to_string();
+
+    for attempt_idx in 0..5 {
+        let ip = format!("198.51.100.{}", 30 + attempt_idx);
+        let (status, _, err) = h
+            .send(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/admin/auth/login/2fa")
+                    .header("x-forwarded-for", ip)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "challenge_token": challenge3, "code": recovery_codes[0] }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(err["error"]["code"], "TOTP_INVALID");
+    }
+
+    // 6th attempt on the same challenge MUST fail with AUTH_CHALLENGE_EXPIRED (max 5 attempts)
+    let (status, _, err) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/auth/login/2fa")
+                .header("x-forwarded-for", "198.51.100.39")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "challenge_token": challenge3, "code": recovery_codes[1] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(err["error"]["code"], "AUTH_CHALLENGE_EXPIRED");
+
+    // 8. Regenerate recovery codes requires live TOTP (rejects recovery code)
+    let (status, _, err) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/account/2fa/recovery-codes/regenerate")
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "password": "super-secure-password-123",
+                        "code": recovery_codes[1]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "TOTP_REQUIRED");
+
+    // 9. Disable 2FA with valid password + unused recovery code
+    let (status, _, disable_body) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/account/2fa/disable")
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "password": "super-secure-password-123",
+                        "code": recovery_codes[1]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "disable 2fa failed: {disable_body}");
+    assert_eq!(disable_body["totp_enabled"], false);
+
+    // Direct login now succeeds without 2FA challenge
+    let (status, direct_headers, direct_body) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/auth/login")
+                .header("x-forwarded-for", "198.51.100.4")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "email": "admin@example.com",
+                        "password": "super-secure-password-123"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(direct_body["requires_2fa"], false);
+    assert!(extract_cookie_pair(&direct_headers).is_some());
+}
+
+#[tokio::test]
+async fn test_hot_wallet_lifecycle_hd_invoices_2fa_enforced_send_and_import() {
+    let h = TestHarness::new(false).await;
+    let (owner_cookie, owner_csrf, store_id) = h.bootstrap_admin().await;
+
+    // Create a non-owner manager user on this store to verify Owner-only enforcement.
+    let (status, _, _) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/users")
+                .header(COOKIE, &owner_cookie)
+                .header("x-csrf-token", &owner_csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "email": "manager@example.com",
+                        "name": "Store Manager",
+                        "password": "manager-secure-password-123",
+                        "role": "user"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, _, _) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/stores/{store_id}/members"))
+                .header(COOKIE, &owner_cookie)
+                .header("x-csrf-token", &owner_csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "email": "manager@example.com", "role": "manager" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, mgr_headers, mgr_login) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/auth/login")
+                .header("x-forwarded-for", "198.51.100.10")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "email": "manager@example.com",
+                        "password": "manager-secure-password-123"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let mgr_cookie = extract_cookie_pair(&mgr_headers).unwrap();
+    let mgr_csrf = mgr_login["csrf_token"].as_str().unwrap().to_string();
+
+    // 1. Switching to hot_wallet before initialization fails with 400 HOT_WALLET_NOT_INITIALIZED
+    let (status, _, err) = h
+        .send(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/api/admin/stores/{store_id}/wallet"))
+                .header(COOKIE, &owner_cookie)
+                .header("x-csrf-token", &owner_csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "wallet_mode": "hot_wallet" }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "HOT_WALLET_NOT_INITIALIZED");
+
+    // 2. Non-owner manager cannot create hot wallet -> 403
+    let (status, _, _) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/stores/{store_id}/wallet/hot/create"))
+                .header(COOKIE, &mgr_cookie)
+                .header("x-csrf-token", &mgr_csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "activate": true }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 3. Owner creates hot wallet -> returns 24-word BIP-39 mnemonic ONCE
+    let (status, _, created_hw) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/stores/{store_id}/wallet/hot/create"))
+                .header(COOKIE, &owner_cookie)
+                .header("x-csrf-token", &owner_csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "activate": true }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "hot create failed: {created_hw}");
+    let mnemonic = created_hw["mnemonic"].as_str().unwrap().to_string();
+    assert_eq!(mnemonic.split_whitespace().count(), 24);
+    let first_addr = created_hw["first_address"].as_str().unwrap().to_string();
+    let first_hash = created_hw["addr_hash"].as_str().unwrap().to_string();
+    assert!(first_addr.starts_with("dxsl1p"));
+    assert_eq!(created_hw["wallet_mode"], "hot_wallet");
+    assert_eq!(created_hw["mnemonic_backed_up"], false);
+
+    // Confirm backup
+    let (status, _, backup_res) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/stores/{store_id}/wallet/hot/confirm-backup"))
+                .header(COOKIE, &owner_cookie)
+                .header("x-csrf-token", &owner_csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(backup_res["mnemonic_backed_up"], true);
+
+    // 4. Automatic HD invoice address allocation (no manual address imports!)
+    let (status, _, inv1) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/stores/{store_id}/invoices"))
+                .header(COOKIE, &owner_cookie)
+                .header("x-csrf-token", &owner_csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "amount_xsl": "1.5" }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "hot invoice 1 failed: {inv1}");
+    assert_eq!(inv1["payment_address"], first_addr);
+
+    let (status, _, inv2) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/stores/{store_id}/invoices"))
+                .header(COOKIE, &owner_cookie)
+                .header("x-csrf-token", &owner_csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "amount_xsl": "2.0" }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "hot invoice 2 failed: {inv2}");
+    let inv2_addr = inv2["payment_address"].as_str().unwrap().to_string();
+    let inv2_hash = inv2["payment_addr_hash"].as_str().unwrap().to_string();
+    assert_ne!(inv2_addr, first_addr);
+    assert!(inv2_addr.starts_with("dxsl1p"));
+
+    // Generate manual receive address -> hd_index 4
+    let (status, _, rec_gen) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/stores/{store_id}/wallet/receive"))
+                .header(COOKIE, &owner_cookie)
+                .header("x-csrf-token", &owner_csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "label": "Treasury" }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "receive gen failed: {rec_gen}");
+    assert_eq!(rec_gen["hd_index"], 4);
+    assert_eq!(rec_gen["label"], "Treasury");
+    assert!(rec_gen["payment_uri"].as_str().unwrap().starts_with("scruple:dxsl1p"));
+
+    // 5. Seed mock UTXOs (1 mature 5 XSL on index 0, 1 immature 1 XSL coinbase on index 2)
+    h.gateway.set_utxos(vec![
+        NodeUtxo {
+            outpoint: Outpoint {
+                height: 50,
+                tx_index: 0,
+                out_index: 0,
+            },
+            txid: "11".repeat(32),
+            addr_version: ADDR_VERSION_V1,
+            addr_hash: first_hash.clone(),
+            amount: 500_000_000,
+            is_coinbase: false,
+            mature: true,
+        },
+        NodeUtxo {
+            outpoint: Outpoint {
+                height: 100,
+                tx_index: 0,
+                out_index: 0,
+            },
+            txid: "22".repeat(32),
+            addr_version: ADDR_VERSION_V1,
+            addr_hash: inv2_hash.clone(),
+            amount: 100_000_000,
+            is_coinbase: true,
+            mature: false,
+        },
+    ]);
+
+    let (status, _, bal) = h
+        .send(
+            Request::builder()
+                .uri(format!("/api/admin/stores/{store_id}/wallet/balance"))
+                .header(COOKIE, &owner_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "balance failed: {bal}");
+    assert_eq!(bal["can_send"], true);
+    assert_eq!(bal["confirmed_spendable_grains"], 500_000_000);
+    assert_eq!(bal["immature_grains"], 100_000_000);
+    assert_eq!(bal["spendable_utxo_count"], 1);
+    assert_eq!(bal["utxo_count"], 2);
+
+    let (recipient_addr, recipient_hash) = devnet_addr(0xAB, ADDR_VERSION_V1);
+
+    // Fee estimate works cleanly
+    let (status, _, est) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/stores/{store_id}/wallet/estimate-fee"))
+                .header(COOKIE, &owner_cookie)
+                .header("x-csrf-token", &owner_csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "recipient_address": recipient_addr,
+                        "amount_xsl": "1.25",
+                        "fee_rate_grains_per_byte": 2
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "estimate-fee failed: {est}");
+    assert!(est["tx_bytes"].as_u64().unwrap() > 260);
+    assert_eq!(est["has_change"], true);
+    assert!(est["max_sendable_grains"].as_u64().unwrap() > 499_000_000);
+
+    // 6. Send Security Gates:
+    // Gate A: Manager cannot send -> 403
+    let (status, _, _) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/stores/{store_id}/wallet/send"))
+                .header(COOKIE, &mgr_cookie)
+                .header("x-csrf-token", &mgr_csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "recipient_address": recipient_addr,
+                        "amount_xsl": "1.25",
+                        "totp_code": "123456"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Gate B: Owner without 2FA enabled -> 403 TOTP_SETUP_REQUIRED
+    let (status, _, err) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/stores/{store_id}/wallet/send"))
+                .header(COOKIE, &owner_cookie)
+                .header("x-csrf-token", &owner_csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "recipient_address": recipient_addr,
+                        "amount_xsl": "1.25",
+                        "totp_code": "123456"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(err["error"]["code"], "TOTP_SETUP_REQUIRED");
+
+    // Enable 2FA for Owner
+    let (_, _, setup2fa) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/account/2fa/setup")
+                .header(COOKIE, &owner_cookie)
+                .header("x-csrf-token", &owner_csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
+    let secret_b32 = setup2fa["secret_base32"].as_str().unwrap().to_string();
+    let secret_bytes = decode_totp_secret(&secret_b32).unwrap();
+    let step_now = current_time_step();
+    let code_enable = compute_totp_code(&secret_bytes, step_now).unwrap();
+
+    let (status, _, enable2fa) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/account/2fa/enable")
+                .header(COOKIE, &owner_cookie)
+                .header("x-csrf-token", &owner_csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "code": code_enable }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let recovery_code_0 = enable2fa["recovery_codes"][0].as_str().unwrap().to_string();
+
+    // Gate C: Recovery code MUST NOT bypass live TOTP on send -> 400 TOTP_REQUIRED
+    let (status, _, err) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/stores/{store_id}/wallet/send"))
+                .header(COOKIE, &owner_cookie)
+                .header("x-csrf-token", &owner_csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "recipient_address": recipient_addr,
+                        "amount_xsl": "1.25",
+                        "totp_code": recovery_code_0
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "TOTP_REQUIRED");
+
+    // Gate D: Replayed TOTP code (same step used to enable 2FA) -> 401 TOTP_INVALID
+    let (status, _, err) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/stores/{store_id}/wallet/send"))
+                .header(COOKIE, &owner_cookie)
+                .header("x-csrf-token", &owner_csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "recipient_address": recipient_addr,
+                        "amount_xsl": "1.25",
+                        "totp_code": code_enable
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(err["error"]["code"], "TOTP_INVALID");
+
+    // 7. Valid live TOTP code (step_now + 1) -> signs with real SQIsign Level 1 and broadcasts!
+    let code_send = compute_totp_code(&secret_bytes, step_now + 1).unwrap();
+    let (status, _, send_res) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/stores/{store_id}/wallet/send"))
+                .header(COOKIE, &owner_cookie)
+                .header("x-csrf-token", &owner_csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "recipient_address": recipient_addr,
+                        "amount_xsl": "1.25",
+                        "fee_rate_grains_per_byte": 2,
+                        "fast_fluff": true,
+                        "note": "Cold vault sweep",
+                        "totp_code": code_send
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "hot send failed: {send_res}");
+    let broadcast_txid = send_res["txid"].as_str().unwrap().to_string();
+    assert_eq!(broadcast_txid.len(), 64);
+    assert_eq!(send_res["amount_grains"], 125_000_000);
+    assert_eq!(send_res["fast_fluff"], true);
+    let fee_paid = send_res["fee_grains"].as_u64().unwrap();
+    let change_ret = send_res["change_grains"].as_u64().unwrap();
+    assert_eq!(125_000_000 + fee_paid + change_ret, 500_000_000);
+
+    let submitted = h.gateway.submitted_txs();
+    assert_eq!(submitted.len(), 1);
+    assert!(submitted[0].1, "fast_fluff flag must propagate to submit_tx");
+
+    // Balance now locks the spent UTXO and reflects pending outgoing + pending change
+    let (_, _, bal_after) = h
+        .send(
+            Request::builder()
+                .uri(format!("/api/admin/stores/{store_id}/wallet/balance"))
+                .header(COOKIE, &owner_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(bal_after["confirmed_spendable_grains"], 0);
+    assert_eq!(bal_after["pending_outgoing_grains"], 125_000_000 + fee_paid);
+    assert_eq!(bal_after["unconfirmed_incoming_grains"], change_ret);
+
+    // Transaction history includes the outgoing broadcast with note & recipient
+    let (status, _, tx_list) = h
+        .send(
+            Request::builder()
+                .uri(format!("/api/admin/stores/{store_id}/wallet/transactions"))
+                .header(COOKIE, &owner_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let tx_items = tx_list["items"].as_array().unwrap();
+    assert_eq!(tx_items.len(), 1);
+    assert_eq!(tx_items[0]["txid"], broadcast_txid);
+    assert_eq!(tx_items[0]["direction"], "send");
+    assert_eq!(tx_items[0]["amount_grains"], -125_000_000);
+    assert_eq!(tx_items[0]["note"], "Cold vault sweep");
+    assert_eq!(tx_items[0]["status"], "pending");
+
+    // Before PaymentWatcher::tick() runs, if the broadcast is already confirmed on-chain
+    // and the change UTXO is in `utxos`, balance must NOT double-count change or inflate pending_outgoing!
+    let change_row = repo::list_hot_wallet_addresses(&h.state.db, &store_id, Some(true))
+        .await
+        .unwrap()
+        .pop()
+        .expect("change address cached");
+    h.gateway.set_utxos(vec![NodeUtxo {
+        outpoint: Outpoint {
+            height: 101,
+            tx_index: 1,
+            out_index: 1,
+        },
+        txid: broadcast_txid.clone(),
+        addr_version: ADDR_VERSION_V1,
+        addr_hash: change_row.addr_hash.clone(),
+        amount: change_ret,
+        is_coinbase: false,
+        mature: true,
+    }]);
+    h.gateway.set_history(vec![AddressHistoryItem {
+        txid: broadcast_txid.clone(),
+        direction: "send".to_string(),
+        amount: -125_000_000,
+        fee: fee_paid,
+        block_height: Some(101),
+        timestamp: Some(Utc::now().timestamp() as u64),
+        confirmations: 1,
+        coinbase: false,
+        wallet_outputs: vec![
+            AddressHistoryOutput {
+                out_index: 0,
+                addr_hash: recipient_hash,
+                amount: 125_000_000,
+            },
+            AddressHistoryOutput {
+                out_index: 1,
+                addr_hash: change_row.addr_hash.clone(),
+                amount: change_ret,
+            },
+        ],
+    }]);
+
+    let (_, _, bal_confirmed_pre_tick) = h
+        .send(
+            Request::builder()
+                .uri(format!("/api/admin/stores/{store_id}/wallet/balance"))
+                .header(COOKIE, &owner_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(bal_confirmed_pre_tick["confirmed_spendable_grains"], change_ret);
+    assert_eq!(bal_confirmed_pre_tick["pending_outgoing_grains"], 0);
+    assert_eq!(bal_confirmed_pre_tick["unconfirmed_incoming_grains"], 0);
+    assert_eq!(bal_confirmed_pre_tick["total_grains"], change_ret);
+
+    // Send Max fee estimate & Send Max sweep using `send_max: true`
+    let (status, _, max_est) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/stores/{store_id}/wallet/estimate-fee"))
+                .header(COOKIE, &owner_cookie)
+                .header("x-csrf-token", &owner_csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "recipient_address": recipient_addr,
+                        "send_max": true,
+                        "fee_rate_grains_per_byte": 1
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "send_max estimate failed: {max_est}");
+    assert_eq!(max_est["has_change"], false);
+    assert_eq!(max_est["change_grains"], 0);
+    assert_eq!(
+        max_est["max_sendable_grains"].as_u64().unwrap() + max_est["fee_grains"].as_u64().unwrap(),
+        change_ret
+    );
+
+    // PaymentWatcher confirms the pending broadcast once node reports confirmations >= 1
+    h.watcher().tick().await.unwrap();
+
+    let pending_left = repo::list_pending_wallet_broadcasts(&h.state.db, Some(&store_id))
+        .await
+        .unwrap();
+    assert!(
+        pending_left.is_empty(),
+        "watcher must mark confirmed wallet_broadcasts as confirmed"
+    );
+
+    // 8. Hot Wallet Import + Gap Scan on a second store
+    let (status, _, store2) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/stores")
+                .header(COOKIE, &owner_cookie)
+                .header("x-csrf-token", &owner_csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "Restored Store" }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let store2_id = store2["id"].as_str().unwrap().to_string();
+
+    // Invalid mnemonic rejected with 400 INVALID_MNEMONIC
+    let (status, _, err) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/stores/{store2_id}/wallet/hot/import"))
+                .header(COOKIE, &owner_cookie)
+                .header("x-csrf-token", &owner_csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "mnemonic": "not a valid bip39 phrase at all" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "INVALID_MNEMONIC");
+
+    // Mark receive indices 0 and 2 as seen on-chain -> gap scan must restore both & advance next_receive_index to 4!
+    h.gateway.mark_seen(&first_hash);
+    h.gateway.mark_seen(&inv2_hash);
+
+    let (status, _, imp) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/stores/{store2_id}/wallet/hot/import"))
+                .header(COOKIE, &owner_cookie)
+                .header("x-csrf-token", &owner_csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "mnemonic": mnemonic,
+                        "activate": true,
+                        "gap_limit": 5
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "hot import failed: {imp}");
+    assert_eq!(imp["first_address"], first_addr);
+    assert_eq!(imp["discovered_receive_count"], 2);
+    assert_eq!(imp["discovered_change_count"], 0);
+    assert_eq!(imp["mnemonic_backed_up"], true);
+
+    let (_, _, w2) = h
+        .send(
+            Request::builder()
+                .uri(format!("/api/admin/stores/{store2_id}/wallet"))
+                .header(COOKIE, &owner_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(w2["wallet_mode"], "hot_wallet");
+    assert_eq!(w2["hot_wallet_initialized"], true);
+    assert_eq!(w2["hot_wallet_next_receive_index"], 4);
 }

@@ -10,6 +10,7 @@
   import LoginPage from './pages/LoginPage.svelte';
   import NodePage from './pages/NodePage.svelte';
   import OverviewPage from './pages/OverviewPage.svelte';
+  import SecurityPage from './pages/SecurityPage.svelte';
   import SetupPage from './pages/SetupPage.svelte';
   import StoreSettingsPage from './pages/StoreSettingsPage.svelte';
   import UsersPage from './pages/UsersPage.svelte';
@@ -85,6 +86,8 @@
       <WebhooksPage />
     {:else if router.route.name === 'admin-settings'}
       <StoreSettingsPage />
+    {:else if router.route.name === 'admin-security'}
+      <SecurityPage />
     {:else if router.route.name === 'admin-users'}
       <UsersPage />
     {:else}

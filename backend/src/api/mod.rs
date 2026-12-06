@@ -25,6 +25,7 @@ use tower_http::trace::TraceLayer;
 use crate::auth::rate_limit::RateLimiters;
 use crate::config::AppConfig;
 use crate::core::events::CheckoutEventBus;
+use crate::core::wallet::StoreLocks;
 use crate::mcp;
 use crate::traits::ScrupleGateway;
 use crate::webhooks::dispatcher::WebhookDispatcher;
@@ -39,6 +40,7 @@ pub struct AppState {
     pub event_bus: CheckoutEventBus,
     pub webhooks: WebhookDispatcher,
     pub rate_limiters: RateLimiters,
+    pub store_locks: StoreLocks,
 }
 
 impl AppState {
@@ -51,6 +53,7 @@ impl AppState {
             event_bus: CheckoutEventBus::default(),
             webhooks,
             rate_limiters: RateLimiters::default(),
+            store_locks: StoreLocks::default(),
         }
     }
 }
@@ -104,12 +107,24 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/stores/{store_id}/webhooks/deliveries/{delivery_id}/redeliver",
             post(merchant::redeliver_webhook),
         )
-        // Admin Bootstrap & Auth
+        // Admin Bootstrap & Auth & Account 2FA
         .route("/api/admin/bootstrap-status", get(admin::bootstrap_status))
         .route("/api/admin/setup", post(admin::initial_setup))
         .route("/api/admin/auth/login", post(admin::login))
+        .route("/api/admin/auth/login/2fa", post(admin::login_2fa))
         .route("/api/admin/auth/logout", post(admin::logout))
         .route("/api/admin/auth/me", get(admin::auth_me))
+        .route("/api/admin/account/2fa", get(admin::get_account_2fa))
+        .route("/api/admin/account/2fa/setup", post(admin::setup_account_2fa))
+        .route("/api/admin/account/2fa/enable", post(admin::enable_account_2fa))
+        .route(
+            "/api/admin/account/2fa/disable",
+            post(admin::disable_account_2fa),
+        )
+        .route(
+            "/api/admin/account/2fa/recovery-codes/regenerate",
+            post(admin::regenerate_recovery_codes),
+        )
         // Admin Users
         .route(
             "/api/admin/users",
@@ -151,7 +166,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/admin/stores/{store_id}/invoices/{invoice_id}/mark-invalid",
             post(admin::admin_invalidate_invoice),
         )
-        // Admin Watch-Only Wallet Management
+        // Admin Wallet Management (Watch-Only & Optional Hot Wallet)
         .route(
             "/api/admin/stores/{store_id}/wallet",
             get(admin::get_wallet).put(admin::update_wallet),
@@ -163,6 +178,38 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/admin/stores/{store_id}/wallet/addresses/{address_id}",
             delete(admin::delete_pool_address),
+        )
+        .route(
+            "/api/admin/stores/{store_id}/wallet/hot/create",
+            post(admin::create_hot_wallet),
+        )
+        .route(
+            "/api/admin/stores/{store_id}/wallet/hot/import",
+            post(admin::import_hot_wallet),
+        )
+        .route(
+            "/api/admin/stores/{store_id}/wallet/hot/confirm-backup",
+            post(admin::confirm_hot_wallet_backup),
+        )
+        .route(
+            "/api/admin/stores/{store_id}/wallet/balance",
+            get(admin::get_wallet_balance),
+        )
+        .route(
+            "/api/admin/stores/{store_id}/wallet/receive",
+            get(admin::get_wallet_receive).post(admin::generate_wallet_receive),
+        )
+        .route(
+            "/api/admin/stores/{store_id}/wallet/transactions",
+            get(admin::get_wallet_transactions),
+        )
+        .route(
+            "/api/admin/stores/{store_id}/wallet/estimate-fee",
+            post(admin::estimate_wallet_fee),
+        )
+        .route(
+            "/api/admin/stores/{store_id}/wallet/send",
+            post(admin::send_wallet_funds),
         )
         // Admin API Keys
         .route(

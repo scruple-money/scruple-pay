@@ -1,20 +1,22 @@
 # ScruplePay
 
-Self-hosted, non-custodial payment processor and hosted checkout server for the **Scruple (`XSL` / `℈`)** cryptocurrency.
+Self-hosted payment processor and hosted checkout server for the **Scruple (`XSL` / `℈`)** cryptocurrency.
 
-ScruplePay runs as a single Rust binary backed by SQLite (WAL mode) and a compiled Svelte 5 frontend. Private keys never touch the server: payment detection runs exclusively in watch-only mode against an embedded or external upstream `scruple` validating node (`v0.0.2`, unmodified).
+ScruplePay runs as a single Rust binary backed by SQLite (WAL mode) and a compiled Svelte 5 frontend, integrating with an embedded or external upstream `scruple` validating node (`v0.0.2`, unmodified). Choose strictly non-custodial **watch-only cold wallets** (zero private keys on the server) or an **optional per-store hot wallet** with 24-word BIP-39 HD auto-derivation, built-in Send/Receive, and mandatory TOTP 2FA protection.
 
 ## Features
 
 - **Hosted Checkout (`/i/:id`)**: Offline QR rendering (`scruple:<addr>?amount=<xsl>`), copyable address and exact `XSL` amount, live Server-Sent Events (SSE) payment & confirmation updates, expiry countdown, double-spend warning, and automatic merchant redirect.
-- **Strictly Non-Custodial Watch-Only Wallets**:
-  - **Address Pool (Recommended)**: Bulk-import pre-generated offline Bech32m (`xsl1p...` / `txsl1p...` / `dxsl1p...`) or legacy hex addresses; validates checksums, rejects previously seen on-chain/mempool addresses via `seen_addresses`, assigns one fresh address per invoice, and alerts on low pool counts.
-  - **Static Address / Native `v2` Multisig Vault**: Receive directly into a single cold address (`xsl1p...`) or native M-of-N SQIsign multisig vault (`xsl1z...`), with automatic unique-amount conflict enforcement across concurrent invoices.
+- **Three Flexible Wallet Modes (Per Store)**:
+  - **Watch-Only Address Pool (Recommended Cold Wallet)**: Zero private keys on the server. Bulk-import pre-generated offline Bech32m (`xsl1p...` / `txsl1p...` / `dxsl1p...`) or legacy hex addresses; validates checksums, rejects previously seen on-chain/mempool addresses via `seen_addresses`, assigns one fresh address per invoice, and alerts on low pool counts.
+  - **Watch-Only Static Address / Native `v2` Multisig Vault**: Zero private keys on the server. Receive directly into a single cold address (`xsl1p...`) or native M-of-N SQIsign multisig vault (`xsl1z...`), with automatic unique-amount conflict enforcement across concurrent invoices.
+  - **Optional Hot Wallet (HD Auto-Derivation + Send/Receive)**: Create or import a 24-word BIP-39 Scruple HD wallet (SQIsign Round-3 Level 1) with automatic fresh receive-address derivation per invoice, AES-256-GCM encrypted master seed at rest, live balance breakdown, receive QR generator, transaction history, fee estimation, and 2FA-protected Send / Send Max sweeping.
+- **TOTP Two-Factor Authentication (RFC 6238)**: Authenticator app setup (offline QR + Base32 secret), single-use recovery codes, atomic anti-replay protection, two-step login enforcement when enabled, and **strictly mandatory live TOTP verification on every hot-wallet coin send**.
 - **Embedded or External Scruple Node**: One-command `docker compose up -d` boots an upstream validating `scruple node --txindex` alongside ScruplePay with shared cookie auth and internal-only RPC, or connect to an existing external node.
 - **Merchant REST API & OpenAPI 3.1**: Scoped Bearer API keys (`sp_...`), exact integer `grains` (`1 XSL = 100,000,000 grains`) and decimal `XSL` string formatting, machine-readable spec at `/api/v1/openapi.json`, and interactive docs at `/api/docs`.
 - **Signed Webhooks**: HMAC-SHA256 (`X-ScruplePay-Sig`), DNS-pinned SSRF protection, 8-attempt exponential backoff retries, delivery logs, test events, and one-click redelivery.
-- **Native MCP Server (`/mcp`)**: Streamable HTTP JSON-RPC 2.0 endpoint allowing AI agents and integrations to create/inspect invoices, check store/node/wallet status, and manage webhooks with scoped API keys.
-- **Multi-User Admin Dashboard**: First-run admin bootstrap, Argon2id + HttpOnly session cookies + CSRF protection, global admin/user roles, and per-store `owner`/`manager`/`viewer` access control.
+- **Native MCP Server (`/mcp`)**: Streamable HTTP JSON-RPC 2.0 endpoint allowing AI agents and integrations to create/inspect invoices, check store/node/wallet status, and manage webhooks with scoped API keys (never exposes wallet seeds or send capabilities).
+- **Multi-User Admin Dashboard**: First-run admin bootstrap, Argon2id + HttpOnly session cookies + CSRF protection + TOTP 2FA, global admin/user roles, and per-store `owner`/`manager`/`viewer` access control.
 
 ---
 
@@ -30,7 +32,7 @@ docker compose up -d
 
 1. Wait for both containers to become healthy (`docker compose ps`).
 2. Open `http://localhost:8080` (or your configured `SCRUPLEPAY_PUBLIC_URL`) to complete first-run admin setup and create your initial store.
-3. Import watch-only receiving addresses under **Store -> Wallet** before creating invoices.
+3. Configure your store wallet under **Store -> Wallet** (import watch-only addresses, set a static/multisig cold address, or create/import an optional hot wallet). If using a hot wallet, enable **TOTP 2FA** under **Account Security** (`/admin/security`) before sending coins.
 
 > **Production HTTPS:** Place ScruplePay behind a TLS-terminating reverse proxy (Caddy, Nginx, or Traefik), set `SCRUPLEPAY_PUBLIC_URL=https://pay.example.com`, and set `SCRUPLEPAY_BIND_HOST=127.0.0.1` in `.env`. Session cookies automatically enable the `Secure` attribute whenever `SCRUPLEPAY_PUBLIC_URL` starts with `https://`.
 
@@ -47,13 +49,19 @@ docker compose up -d
 
 ---
 
-## Cold / Watch-Only Wallet Workflow
+## Wallet Modes
 
-Scruple uses post-quantum SQIsign (`sqisign-rs`), which has no homomorphic xpub or view-key derivation, and `scruple node` deliberately exposes zero wallet RPCs. ScruplePay therefore never stores private keys or seeds.
+Scruple uses post-quantum SQIsign (`sqisign-rs`), which has no homomorphic xpub or view-key derivation, and `scruple node` deliberately exposes zero wallet RPCs. ScruplePay supports three per-store wallet modes so you can match your exact security model:
 
-### Mode 1: Watch-Only Address Pool (Recommended)
+| Mode | Private Keys on Server | Unique Address per Invoice | Built-in Send / Sweep | Best For |
+| --- | --- | --- | --- | --- |
+| `address_pool` | **None (Cold / Watch-Only)** | Yes (from pre-imported pool) | No | Production stores prioritizing cold-storage security |
+| `static_address` | **None (Cold / Watch-Only)** | No (unique amount per active invoice) | No | Treasury / native `v2` M-of-N multisig vaults & low concurrency |
+| `hot_wallet` | **AES-256-GCM Encrypted Seed** | Yes (automatic BIP-39 HD derivation) | Yes (**Owner + 2FA required**) | Zero-maintenance address derivation & operational balances |
 
-Generate a batch of receiving addresses on an offline or separate device using the official `scruple` CLI (or Scruple GUI / Android):
+### Mode 1: Watch-Only Address Pool (Recommended Cold Wallet)
+
+Zero private keys or seeds ever touch the server. Generate a batch of receiving addresses on an offline or separate device using the official `scruple` CLI (or Scruple GUI / Android):
 
 ```bash
 # 1. Create an encrypted HD wallet on your cold/merchant machine (back up the 24-word mnemonic!)
@@ -70,9 +78,9 @@ scruple wallet list --network mainnet --wallet merchant.json
 
 Paste the resulting `xsl1p...` addresses (newline- or comma-separated) into **Admin -> Wallet -> Import Addresses**. ScruplePay verifies every Bech32m checksum and network prefix, checks `seen_addresses` on your node to skip any address already seen on-chain or in the mempool, and assigns one unique address per invoice. The dashboard warns when available addresses drop to or below `low_pool_threshold` (default `20`).
 
-### Mode 2: Static Address or Native `v2` Multisig Vault
+### Mode 2: Watch-Only Static Address or Native `v2` Multisig Vault
 
-For treasury/cold-vault setups or low-concurrency checkouts, switch the store wallet mode to `static_address` and enter either a single cold `v1` address (`xsl1p...`) or a native `v2` M-of-N SQIsign multisig address (`xsl1z...`):
+Zero private keys or seeds touch the server. For treasury/cold-vault setups or low-concurrency checkouts, switch the store wallet mode to `static_address` and enter either a single cold `v1` address (`xsl1p...`) or a native `v2` M-of-N SQIsign multisig address (`xsl1z...`):
 
 ```bash
 # Each cosigner exports their 83-byte SQIsign public key hex (166 hex chars)
@@ -90,6 +98,33 @@ scruple multisig address \
 ```
 
 Paste the resulting `xsl1z...` address into **Admin -> Wallet -> Static Address**. To guarantee unambiguous payment attribution, ScruplePay rejects concurrent active invoices on the same static address that share an identical `amount_grains` (`409 Conflict`, `STATIC_ADDRESS_AMOUNT_CONFLICT`).
+
+### Mode 3: Optional Hot Wallet (BIP-39 HD Auto-Derivation + Send/Receive)
+
+For stores that want automatic infinite address derivation and built-in coin management without manually refilling an address pool, a store `owner` (or global `admin`) can initialize a per-store **Hot Wallet** under **Admin -> Wallet**:
+
+- **Create or Import**:
+  - **Create New Hot Wallet**: Generates a fresh 24-word English BIP-39 recovery phrase (`scruple v0.0.2` HD-compatible: `BLAKE3("scruple-hd-v1" || master_seed || index_u32_le)` -> `ChaCha20Rng` -> SQIsign Round-3 Level 1). The 24-word phrase is shown **once** and never stored in plaintext — write it down offline before dismissing.
+  - **Import Existing Seed**: Paste an existing BIP-39 Scruple recovery phrase; ScruplePay runs a `seen_addresses` gap scan across receive (even indices `0, 2, 4...`) and change (odd indices `1, 3, 5...`) paths to restore address indexes automatically.
+- **Automatic Invoice Derivation**: Every new invoice created via the Admin UI, REST API, or MCP automatically derives and assigns the next unused even HD receive address.
+- **Built-in Balance, Receive, History & Send**:
+  - **Balance**: Live breakdown of confirmed spendable, unconfirmed incoming/outgoing, and immature coinbase `XSL`, plus recommended mempool fee rate (`gr/B`).
+  - **Receive**: View or generate fresh HD receive addresses with offline `scruple:<addr>` QR codes.
+  - **Transaction History**: Combined on-chain/mempool history across all derived receive and change addresses alongside recorded outgoing broadcasts.
+  - **Send / Sweep (Owner + TOTP 2FA Required)**: Send an exact `XSL` amount or **Send Max** (sweep funds to cold storage) with canonical consensus sorting, dust/fee validation (`5,000 grains` dust floor, `>= 1 gr/B` relay fee), SQIsign Level 1 signing, and per-store concurrency locking so simultaneous sends cannot double-select UTXOs.
+- **Key Storage & Isolation**: Only the 64-byte master seed is persisted, encrypted at rest with **AES-256-GCM**. Derived public keys and Bech32m addresses are cached in SQLite so polling never runs keygen, and signing secret keys are derived ephemerally into zeroized memory (`zeroize`) only during spend signing. API keys and MCP endpoints can **never** create/import hot wallets or send coins.
+
+---
+
+## Two-Factor Authentication (TOTP 2FA)
+
+ScruplePay includes built-in **RFC 6238 TOTP 2FA** (HMAC-SHA1, 6 digits, 30-second window, ±1 step clock drift tolerance) compatible with standard authenticator apps (Aegis, 1Password, Authy, Google Authenticator, etc.).
+
+- **Setup (`/admin/security`)**: Generate a 2FA secret, scan the offline `otpauth://totp/ScruplePay:...` QR code (or copy the Base32 key), and confirm with a live 6-digit code. Upon enabling, ScruplePay generates **single-use recovery codes** shown **once** and stored strictly as SHA-256 hashes.
+- **Login Enforcement**: When 2FA is enabled on an account, `POST /api/admin/auth/login` returns a short-lived two-step challenge instead of a session cookie. Complete sign-in with either a 6-digit authenticator code or a single-use recovery code.
+- **Mandatory for Hot-Wallet Sends**: Sending funds from a store hot wallet **strictly requires** the store `owner` (or global `admin`) to have 2FA enabled and supply a fresh, live 6-digit TOTP code on every send. Recovery codes are accepted for login and disabling 2FA, but are **never** accepted to authorize coin sends.
+- **Atomic Anti-Replay**: Each accepted 30-second TOTP step is recorded atomically in SQLite, preventing the same 6-digit code from being replayed within the same or earlier time window.
+- **Manage / Regenerate**: Disabling 2FA or regenerating recovery codes requires both your current password and valid 2FA verification.
 
 ---
 
@@ -249,10 +284,14 @@ ScruplePay exposes a native Model Context Protocol server at `POST /mcp` (JSON-R
 
 ## Security Model
 
-- **Zero Private Keys on Server**: Watch-only address pools and static/multisig cold addresses ensure server compromise cannot spend funds.
-- **No Hardcoded Weak Secrets**: If `SCRUPLEPAY_MASTER_KEY` is unset, ScruplePay generates a 32-byte CSPRNG key on first boot into `<SCRUPLEPAY_DATA_DIR>/.master_key` (`0600`) and refuses to start if malformed.
-- **Encryption at Rest**: Webhook signing secrets and external node RPC tokens are encrypted with AES-256-GCM (random 96-bit nonce per value).
-- **Session & Credential Hygiene**: Argon2id password hashing (minimum 12 characters), SHA-256 hashed session tokens and API keys in SQLite, `HttpOnly; SameSite=Lax` cookies (+ `Secure` on HTTPS), constant-time `X-CSRF-Token` validation on mutating admin routes, and per-IP token-bucket rate limiting.
+- **Watch-Only Cold Storage vs. Optional Hot Wallet**:
+  - Watch-only modes (`address_pool` and `static_address` / `v2` multisig) keep **zero private keys on the server**, so a server compromise cannot spend funds.
+  - The optional `hot_wallet` mode stores only the AES-256-GCM encrypted 64-byte master seed (never the mnemonic), derives signing keys ephemerally into zeroized memory, and requires store `owner` / `admin` access plus live TOTP 2FA on every send. Keep only operational balances in a hot wallet and periodically sweep excess funds to cold storage or a `v2` multisig vault.
+- **Critical Backups (Hot Wallet Users)**:
+  - **Back up your 24-word BIP-39 recovery phrase offline**: Displayed once on hot-wallet creation and never stored on the server. Keep an offline paper or metal backup so you can always recover funds in ScruplePay or the upstream `scruple` CLI (`v0.0.2`).
+  - **Back up `.master_key` / `SCRUPLEPAY_MASTER_KEY`**: If `SCRUPLEPAY_MASTER_KEY` is unset, ScruplePay generates a 32-byte CSPRNG key on first boot into `<SCRUPLEPAY_DATA_DIR>/.master_key` (`0600`) and refuses to start if malformed. Losing this master key makes AES-256-GCM encrypted hot-wallet seeds, TOTP 2FA secrets, webhook secrets, and external node RPC tokens in `scruplepay.db` unreadable — always back up `SCRUPLEPAY_MASTER_KEY` (or `.master_key`) securely alongside your database and offline 24-word seed.
+- **Encryption at Rest**: Hot-wallet master seeds, TOTP 2FA secrets, webhook signing secrets, and external node RPC tokens are encrypted with AES-256-GCM using a unique random 96-bit nonce per value.
+- **Session, 2FA & Credential Hygiene**: Argon2id password hashing (minimum 12 characters), SHA-256 hashed session tokens, API keys, and single-use 2FA recovery codes in SQLite, atomic TOTP anti-replay protection, `HttpOnly; SameSite=Lax` cookies (+ `Secure` on HTTPS), constant-time `X-CSRF-Token` validation on mutating admin routes, and per-IP token-bucket rate limiting. API keys and MCP endpoints can never access wallet seeds or send coins.
 - **SSRF Protection**: Webhook URLs are DNS-resolved prior to connection, verified against loopback/RFC1918/link-local/CGNAT/ULA/metadata denylists, IP-pinned on the HTTP client to prevent DNS rebinding, and sent with redirects disabled (`SCRUPLEPAY_ALLOW_LOCAL_WEBHOOKS=true` opts out for local dev only).
 - **Double-Spend Protection**: Monitors `dsproofs` from the Scruple node; invoices with `double_spend_detected` are never allowed to settle at 0-conf and require at least 1 on-chain confirmation.
 - **Container Hardening**: Both containers run as non-root UID/GID `1000:1000` with `cap_drop: [ALL]` and `no-new-privileges:true`, and the node RPC port is never published outside the internal Docker bridge network.

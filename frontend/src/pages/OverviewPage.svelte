@@ -53,7 +53,7 @@
   <div class="page-header">
     <div>
       <h1 class="page-title">{store ? store.name : 'Overview'}</h1>
-      <p class="page-subtitle">Real-time Scruple payment metrics, watch-only address pool, and node health.</p>
+      <p class="page-subtitle">Real-time Scruple payment metrics, wallet health, and node sync status.</p>
     </div>
     {#if store}
       <div class="row">
@@ -139,14 +139,19 @@
       </div>
 
       <div class="card metric-card">
-        <div class="metric-label">Watch-Only Wallet</div>
+        <div class="metric-label">Store Wallet</div>
         {#if stats.pool.wallet_mode === 'address_pool'}
           <div class="metric-value tabular" class:text-warn={stats.pool.low_pool_warning}>
             {stats.pool.available_addresses}
             <span class="metric-unit">ready</span>
           </div>
           <div class="metric-meta text-xs muted tabular">
-            {stats.pool.assigned_addresses} assigned · threshold {stats.pool.low_pool_threshold}
+            Watch-only pool · {stats.pool.assigned_addresses} assigned
+          </div>
+        {:else if stats.pool.wallet_mode === 'hot_wallet'}
+          <div class="metric-value" style="font-size: 20px;">Hot Wallet</div>
+          <div class="metric-meta text-xs muted">
+            HD auto-derivation · 2FA sends
           </div>
         {:else}
           <div class="metric-value" style="font-size: 20px;">Static Cold</div>
