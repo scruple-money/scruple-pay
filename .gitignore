@@ -1,0 +1,28 @@
+# Rust
+/target
+/backend/target
+**/*.rs.bk
+
+# Frontend / Node
+/frontend/node_modules
+/frontend/dist
+/frontend/.svelte-kit
+*.tsbuildinfo
+
+# Local runtime data & secrets
+/data
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local
+.master_key
+.cookie
+
+# OS & editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
