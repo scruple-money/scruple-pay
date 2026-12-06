@@ -1,6 +1,8 @@
 pub mod address;
 pub mod gateway;
+pub mod hd;
 pub mod rpc;
+pub mod tx;
 
 use std::sync::Arc;
 

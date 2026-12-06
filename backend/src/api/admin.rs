@@ -951,7 +951,7 @@ pub async fn update_wallet(
                 Some(i64::from(parsed.version)),
             )
         }
-        WalletMode::AddressPool => {
+        WalletMode::AddressPool | WalletMode::HotWallet => {
             if let Some(raw) = req
                 .static_address
                 .as_deref()

@@ -874,6 +874,12 @@ pub async fn create_invoice_atomic(
 
             (addr, hash, ver)
         }
+        WalletMode::HotWallet => {
+            return Err(AppError::bad_request(
+                "HOT_WALLET_NOT_INITIALIZED",
+                "Hot wallet invoice allocation is scheduled for Phase B (core-wallet-2fa)",
+            ));
+        }
     };
 
     let payment_uri = format_payment_uri(&payment_address, req.amount_grains);

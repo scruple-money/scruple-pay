@@ -4,7 +4,8 @@ use async_trait::async_trait;
 
 use crate::error::AppResult;
 use crate::types::{
-    AddressHistoryItem, DoubleSpendProof, NodeConnectionConfig, NodeStatus, ScrupleNetwork,
+    AddressHistoryItem, DoubleSpendProof, MempoolStats, NodeConnectionConfig, NodeStatus, NodeUtxo,
+    ScrupleNetwork, SubmitTxResult,
 };
 
 /// Boundary trait between `backend-core` and `backend-scruple`.
@@ -38,4 +39,16 @@ pub trait ScrupleGateway: Send + Sync {
 
     /// Query active 0-conf double-spend fraud proofs via `dsproofs`.
     async fn dsproofs(&self) -> AppResult<Vec<DoubleSpendProof>>;
+
+    /// Query confirmed UTXOs (`utxos` RPC, chunked `<= 1,000` per RPC call) for the given
+    /// 64-hex `addr_hash`es.
+    async fn utxos(&self, addr_hashes: &[String]) -> AppResult<Vec<NodeUtxo>>;
+
+    /// Query `mempool` RPC and compute current congestion & recommended fee rate
+    /// (`>= MIN_RELAY_FEE_PER_BYTE`).
+    async fn mempool_fee_rate(&self) -> AppResult<MempoolStats>;
+
+    /// Broadcast a signed canonical transaction hex string via `submit_tx` RPC.
+    /// `fast_fluff = false` originates via Dandelion++ stem phase; `true` fluffs immediately.
+    async fn submit_tx(&self, tx_hex: &str, fast_fluff: bool) -> AppResult<SubmitTxResult>;
 }

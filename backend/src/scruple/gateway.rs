@@ -13,8 +13,9 @@ use crate::error::{AppError, AppResult};
 use crate::scruple::rpc::{normalize_rpc_url, ScrupleRpcClient};
 use crate::traits::ScrupleGateway;
 use crate::types::{
-    AddressHistoryItem, AddressHistoryOutput, DoubleSpendProof, NodeConnectionConfig, NodeStatus,
-    ScrupleNetwork, DUST_FLOOR_GRAINS, GRAINS_PER_XSL,
+    AddressHistoryItem, AddressHistoryOutput, DoubleSpendProof, MempoolStats,
+    NodeConnectionConfig, NodeStatus, NodeUtxo, ScrupleNetwork, SubmitTxResult, DUST_FLOOR_GRAINS,
+    GRAINS_PER_XSL,
 };
 
 /// Maximum number of address hashes accepted per Scruple `seen_addresses` / `address_history` call
@@ -352,6 +353,27 @@ impl ScrupleGateway for RpcScrupleGateway {
                 conflicting_txid: p.conflicting_txid.trim().to_ascii_lowercase(),
             })
             .collect())
+    }
+
+    async fn utxos(&self, _addr_hashes: &[String]) -> AppResult<Vec<NodeUtxo>> {
+        Err(AppError::service_unavailable(
+            "NOT_IMPLEMENTED",
+            "ScrupleGateway::utxos is scheduled for Phase B (scruple-tx)",
+        ))
+    }
+
+    async fn mempool_fee_rate(&self) -> AppResult<MempoolStats> {
+        Err(AppError::service_unavailable(
+            "NOT_IMPLEMENTED",
+            "ScrupleGateway::mempool_fee_rate is scheduled for Phase B (scruple-tx)",
+        ))
+    }
+
+    async fn submit_tx(&self, _tx_hex: &str, _fast_fluff: bool) -> AppResult<SubmitTxResult> {
+        Err(AppError::service_unavailable(
+            "NOT_IMPLEMENTED",
+            "ScrupleGateway::submit_tx is scheduled for Phase B (scruple-tx)",
+        ))
     }
 }
 

@@ -23,8 +23,9 @@ use scruplepay::error::AppResult;
 use scruplepay::scruple::address::format_bech32m_address;
 use scruplepay::traits::ScrupleGateway;
 use scruplepay::types::{
-    AddressHistoryItem, AddressHistoryOutput, DoubleSpendProof, NodeConnectionConfig, NodeMode,
-    NodeStatus, ScrupleNetwork, ADDR_VERSION_V1, ADDR_VERSION_V2,
+    AddressHistoryItem, AddressHistoryOutput, DoubleSpendProof, MempoolStats, NodeConnectionConfig,
+    NodeMode, NodeStatus, NodeUtxo, ScrupleNetwork, SubmitTxResult, ADDR_VERSION_V1,
+    ADDR_VERSION_V2, MIN_RELAY_FEE_PER_BYTE,
 };
 use scruplepay::webhooks::signing::verify_webhook_signature;
 
@@ -148,6 +149,28 @@ impl ScrupleGateway for MockScrupleGateway {
 
     async fn dsproofs(&self) -> AppResult<Vec<DoubleSpendProof>> {
         Ok(self.inner.lock().unwrap().dsproofs.clone())
+    }
+
+    async fn utxos(&self, _addr_hashes: &[String]) -> AppResult<Vec<NodeUtxo>> {
+        Ok(Vec::new())
+    }
+
+    async fn mempool_fee_rate(&self) -> AppResult<MempoolStats> {
+        Ok(MempoolStats {
+            tx_count: 1,
+            total_bytes: 512,
+            min_fee_per_byte: MIN_RELAY_FEE_PER_BYTE,
+            recommended_fee_per_byte: MIN_RELAY_FEE_PER_BYTE,
+        })
+    }
+
+    async fn submit_tx(&self, tx_hex: &str, fast_fluff: bool) -> AppResult<SubmitTxResult> {
+        Ok(SubmitTxResult {
+            txid: "bb".repeat(32),
+            fee: (tx_hex.len() / 2) as u64,
+            bytes: tx_hex.len() / 2,
+            fast_fluff,
+        })
     }
 }
 

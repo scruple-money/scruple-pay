@@ -10,6 +10,21 @@ pub const GRAINS_PER_XSL: u64 = 100_000_000;
 /// Scruple mempool/wallet dust floor: 5,000 grains (0.00005 XSL).
 pub const DUST_FLOOR_GRAINS: u64 = 5_000;
 
+/// Minimum transaction relay fee rate in grains per serialized byte.
+pub const MIN_RELAY_FEE_PER_BYTE: u64 = 1;
+
+/// SQIsign Round-3 Level 1 public key size in bytes.
+pub const SQISIGN_PK_LEN: usize = 83;
+
+/// SQIsign Round-3 Level 1 compressed signature size in bytes.
+pub const SQISIGN_SIG_LEN: usize = 176;
+
+/// Maximum serialized Scruple transaction size in bytes (100 KB).
+pub const MAX_TX_SIZE_BYTES: usize = 100_000;
+
+/// Maximum inputs/outputs per Scruple transaction.
+pub const MAX_TX_IO: usize = 1_024;
+
 /// Supported Scruple address version 1: SQIsign Round-3 Level 1 single-sig.
 pub const ADDR_VERSION_V1: u8 = 1;
 
@@ -136,6 +151,7 @@ impl fmt::Debug for NodeConnectionConfig {
 pub enum WalletMode {
     AddressPool,
     StaticAddress,
+    HotWallet,
 }
 
 impl WalletMode {
@@ -143,6 +159,7 @@ impl WalletMode {
         match self {
             Self::AddressPool => "address_pool",
             Self::StaticAddress => "static_address",
+            Self::HotWallet => "hot_wallet",
         }
     }
 }
@@ -154,6 +171,7 @@ impl FromStr for WalletMode {
         match s.trim().to_ascii_lowercase().as_str() {
             "address_pool" => Ok(Self::AddressPool),
             "static_address" => Ok(Self::StaticAddress),
+            "hot_wallet" => Ok(Self::HotWallet),
             other => Err(format!("invalid wallet mode {other:?}")),
         }
     }
@@ -297,6 +315,51 @@ pub struct DoubleSpendProof {
     pub outpoint: String,
     pub original_txid: String,
     pub conflicting_txid: String,
+}
+
+/// Compact Scruple UTXO outpoint pointer: `(block_height, tx_index, out_index)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Outpoint {
+    pub height: u64,
+    pub tx_index: u32,
+    pub out_index: u32,
+}
+
+/// Confirmed UTXO entry returned by Scruple's `utxos` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeUtxo {
+    pub outpoint: Outpoint,
+    /// 64-char lowercase hex transaction ID that created this output.
+    pub txid: String,
+    /// Consensus address version (`1` = v1 single-sig, `2` = v2 multisig).
+    pub addr_version: u8,
+    /// 64-char lowercase hex 32-byte address commitment hash.
+    pub addr_hash: String,
+    /// Value in grains (1 XSL = 100,000,000 grains).
+    pub amount: u64,
+    pub is_coinbase: bool,
+    /// `true` iff non-coinbase OR `(tip_height + 1) >= outpoint.height + coinbase_maturity`.
+    pub mature: bool,
+}
+
+/// Live mempool summary & recommended fee rate derived from Scruple's `mempool` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MempoolStats {
+    pub tx_count: usize,
+    pub total_bytes: usize,
+    /// Minimum relay fee rate in grains/byte (always `>= MIN_RELAY_FEE_PER_BYTE`).
+    pub min_fee_per_byte: u64,
+    /// Recommended fee rate in grains/byte (always `>= MIN_RELAY_FEE_PER_BYTE`).
+    pub recommended_fee_per_byte: u64,
+}
+
+/// Confirmation returned by Scruple's `submit_tx` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitTxResult {
+    pub txid: String,
+    pub fee: u64,
+    pub bytes: usize,
+    pub fast_fluff: bool,
 }
 
 /// Format integer grains as a canonical trimmed decimal XSL string (e.g., 150_000_000 -> "1.5").

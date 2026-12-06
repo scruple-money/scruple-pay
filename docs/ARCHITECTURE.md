@@ -512,3 +512,146 @@ To enable parallel development with zero merge conflicts, files are strictly par
 - `backend/Cargo.toml`, `backend/migrations/0001_initial_schema.sql`, `backend/src/lib.rs`, `backend/src/config.rs`, `backend/src/error.rs`, `backend/src/types.rs`, and `backend/src/traits.rs` are finalized in Phase 1 and MUST NOT be edited concurrently by multiple Phase 2 workers.
 - `backend-scruple` implements `scruple::build_gateway(...) -> Arc<dyn ScrupleGateway>` plus `scruple::address::*` helpers declared in `backend/src/scruple/mod.rs`.
 - `backend-core` consumes `Arc<dyn ScrupleGateway>` and `scruple::address::*` exclusively through their public signatures.
+
+---
+
+## 11. Phase 2 Addendum: Hot Wallet, Send/Receive & TOTP 2FA
+
+This addendum freezes the cryptographic, database, RPC, REST API, and worker-ownership contracts for adding:
+1. **Optional per-store Hot Wallet mode (`wallet_mode = 'hot_wallet'`) + full Wallet Send/Receive/Balance/Tx History** alongside existing Watch-Only Address Pool (`address_pool`) and Static / `v2` Multisig (`static_address`) modes — requiring **zero modifications** to upstream Scruple node software.
+2. **TOTP 2FA (RFC 6238)** required for **login** (when enabled on the user account) and **mandatory on every hot-wallet coin send** (a user MUST have 2FA enabled and supply a valid, non-replayed 6-digit TOTP code on every spend).
+
+### 11.1 Verified Upstream Scruple Protocol & Native Build Dependencies
+
+Verified directly against `/home/barry/Projects/scruple` (`v0.0.2`):
+
+- **Crate & Native Build Deps**:
+  - `sqisign-rs = "0.6"` (`0.6.1`) is **100% pure Rust** (`no_std`, `build = false`, zero C/CMake/GMP dependencies).
+  - `blake3 = "1.5"`, `bip39 = "2"`, `rand_chacha = "0.3"`, `zeroize = { version = "1", features = ["derive"] }`, `sha1 = "0.10"`, `data-encoding = "2"` match upstream `scruple` (`randomx-rs` is NOT needed in ScruplePay).
+  - `rust:1-bookworm` already ships `gcc`/`g++`/`make`; `devops-2` should verify `cmake`/`g++` availability only if any transitive crate requires it and confirm `cargo build --release --locked` succeeds cleanly in Docker.
+- **Deterministic HD Derivation (`scruple::hd`)**:
+  - 24-word English BIP-39 mnemonic (256-bit `OsRng` entropy) -> 64-byte master seed via `mnemonic.to_seed("")` (empty passphrase).
+  - `child_seed = BLAKE3("scruple-hd-v1" || master_seed[64] || index.to_le_bytes()[4])` (32 bytes).
+  - `rng = ChaCha20Rng::from_seed(child_seed)` -> `sqisign_rs::generate::<Level1>(&mut rng)` -> `(pk: [u8; 83], sk: Vec<u8>)`.
+  - `addr_hash = BLAKE3("scruple-addr-v1" || pk[83])`.
+  - **Index parity convention**: even indices (`0, 2, 4, ...`) are **receive** addresses; odd indices (`1, 3, 5, ...`) are **change** addresses. Initial creation derives index `0` immediately (`next_receive_index = 2`, `next_change_index = 1`).
+  - **Key-storage invariant**: Only the AES-256-GCM encrypted 64-byte `master_seed` is stored in `store_hot_wallets`. Mnemonics are NEVER stored. Derived public keys & Bech32m addresses are cached in `hot_wallet_addresses` so polling/balance/invoice allocation never re-run slow SQIsign keygen. Secret keys are derived ephemerally into `Zeroizing<Vec<u8>>` ONLY during `build_and_sign_spend` and zeroized on drop.
+- **Canonical Transaction Wire Format & Signing (`scruple::tx`)**:
+  - Unsigned LEB128 canonical varints (matching `scruple/src/codec.rs`).
+  - `Outpoint`: `varint(height) || varint(tx_index) || varint(out_index)`.
+  - `Output`: `u8(addr_version) || [u8; 32](addr_hash) || varint(amount)`.
+  - `TxAuth::SingleSig` (260 bytes fixed): `u8(1) || [u8; 83](pubkey) || [u8; 176](compressed_sig)`.
+  - Unsigned body (`encode_body`): `u8(0)` (normal tx flag) || `varint(inputs.len())` || inputs || `varint(outputs.len())` || outputs.
+  - Full tx (`encode`): `encode_body` || `varint(auth.len())` || auth entries.
+  - **Mandatory canonical sorting (consensus rules)**:
+    - `inputs`: strictly ascending by `Outpoint` `(height, tx_index, out_index)` (no duplicates).
+    - `outputs`: non-decreasing by `(addr_version, addr_hash, amount)` (prevents change-position fingerprinting).
+    - `auth`: deduplicated 1 entry per unique spent `(addr_version, addr_hash)`, strictly ascending by `(addr_version, addr_hash)`.
+  - **Hashes**:
+    - Non-malleable `txid = BLAKE3("scruple-txid-v1" || encode_body)`.
+    - Reorg-safe `sighash = BLAKE3("scruple-sighash-v1" || txid || for u in spent_utxos { u.txid[32] || u.output.encode() })` (in the exact canonically sorted input order!).
+    - Signing: `SigningKey::<Level1>::from_bytes(&sk)` -> `sk.sign(&sighash, &mut OsRng)` -> `sig.compress().to_bytes()` (176 bytes).
+  - **Policy & Consensus Limits**:
+    - `DUST_FLOOR_GRAINS = 5_000` (every output must be `>= 5_000`; change `< 5_000` is absorbed into fee and `used_change_output = false`).
+    - `MIN_RELAY_FEE_PER_BYTE = 1` grain/byte (`fee >= exact_tx_bytes * fee_rate_grains_per_byte`).
+    - `MAX_TX_SIZE_BYTES = 100_000`, `MAX_TX_IO = 1_024`.
+    - Coinbase maturity enforced by node (`24` mainnet, `6` testnet, `2` devnet); `utxos` RPC returns `mature: bool` for each UTXO. Only `mature == true` and `addr_version == 1` UTXOs are spendable by a v1 hot wallet.
+- **New Scruple Node RPC Wire Schemas (`ScrupleGateway`)**:
+  - `utxos`:
+    - Request: `{"method":"utxos","params":{"addr_hashes":["<64-hex>", ...]}}` (chunked `<= 1,000`, never omitted/null; empty input skips RPC).
+    - Wire response: array of `{"outpoint":{"height":u64,"tx_index":u32,"out_index":u32},"utxo":{"txid":[u8;32],"output":{"addr_version":u8,"addr_hash":[u8;32],"amount":u64},"is_coinbase":bool},"mature":bool}`.
+    - **Wire quirk**: `utxo.txid` and `utxo.output.addr_hash` are serialized as **JSON arrays of 32 integers (`[u8; 32]`)**, NOT hex strings! `RpcScrupleGateway::utxos` decodes `[u8; 32]` and normalizes both to 64-char lowercase hex in `NodeUtxo`.
+  - `mempool`:
+    - Request: `{"method":"mempool","params":{}}`.
+    - Wire response: `{"count":usize,"bytes":usize,"txs":[{"txid":"...","fee":u64,"bytes":usize,"fee_per_byte":f64,"inputs":usize,"outputs":usize}]}`.
+    - `RpcScrupleGateway::mempool_fee_rate` computes `MempoolStats { tx_count, total_bytes, min_fee_per_byte: 1, recommended_fee_per_byte }` (using median/75th-percentile `ceil(fee_per_byte)` when mempool exceeds 200 KB, else `MIN_RELAY_FEE_PER_BYTE = 1`).
+  - `submit_tx`:
+    - Request: `{"method":"submit_tx","params":{"tx_hex":"<hex>","fast_fluff":bool}}`.
+    - Wire response: `{"txid":"<64-hex>","fee":u64,"bytes":usize,"fast_fluff":bool}`.
+
+### 11.2 Database Migration `0002_hot_wallet_and_2fa.sql`
+
+- `db::init_pool` executes `sqlx::migrate!` on a dedicated single connection with `foreign_keys(false)` and verifies `PRAGMA foreign_key_check` before opening the `foreign_keys(true)` runtime pool — safely rebuilding `stores` atomically inside sqlx's migration transaction with `CHECK (wallet_mode IN ('address_pool', 'static_address', 'hot_wallet'))` while preserving all existing rows and child FK references (`store_members`, `store_addresses`, `invoices`, `api_keys`, `webhooks`, `webhook_deliveries`, `audit_logs`).
+- Extends `users` with:
+  - `totp_enabled INTEGER NOT NULL DEFAULT 0 CHECK (totp_enabled IN (0, 1))`
+  - `totp_secret_enc TEXT` (AES-256-GCM encrypted active Base32/hex secret)
+  - `totp_pending_secret_enc TEXT` (AES-256-GCM encrypted unverified setup secret)
+  - `totp_last_used_step INTEGER` (last accepted 30-sec RFC 6238 time-step for atomic anti-replay)
+  - `totp_enabled_at TEXT`
+- Adds tables:
+  - `user_recovery_codes (id, user_id, code_hash, used_at, created_at)` — 10 hashed single-use login recovery codes.
+  - `auth_challenges (token_hash, user_id, attempts, expires_at, consumed_at, ip_address, user_agent, created_at)` — 5-minute single-use 2FA login step tokens (max 5 failed attempts).
+  - `store_hot_wallets (store_id, master_seed_encrypted, mnemonic_backed_up, next_receive_index, next_change_index, created_by_user_id, created_at, updated_at)`.
+  - `hot_wallet_addresses (id, store_id, hd_index, is_change, address, addr_hash, pubkey_hex, label, assigned_invoice_id, created_at)`.
+  - `wallet_broadcasts (id, store_id, txid, recipient_address, recipient_addr_hash, recipient_addr_version, amount_grains, fee_grains, change_grains, change_address, tx_bytes, fast_fluff, spent_outpoints_json, status, initiated_by_user_id, note, created_at, updated_at)`.
+
+### 11.3 TOTP 2FA (RFC 6238) Contract & Endpoints
+
+- **Algorithm**: HMAC-SHA1, 6 digits, 30-second period, ±1 step window (`-1, 0, +1`), 20-byte CSPRNG secret (`BASE32_NOPAD` in `otpauth://totp/ScruplePay:<email>?secret=<BASE32>&issuer=ScruplePay&algorithm=SHA1&digits=6&period=30`).
+- **Atomic anti-replay**: Every TOTP verification MUST execute a conditional SQLite update `UPDATE users SET totp_last_used_step = ? WHERE id = ? AND totp_enabled = 1 AND (totp_last_used_step IS NULL OR totp_last_used_step < ?)` and require `rows_affected == 1`. Reusing a code from the same or earlier 30s window returns `401 TOTP_INVALID`.
+- **Recovery codes**: 10 single-use codes formatted `XXXXX-XXXXX` from unambiguous 32-char alphabet (`ABCDEFGHJKLMNPQRSTUVWXYZ23456789`), stored as `SHA-256("scruplepay-recovery-v1:" || user_id || ":" || normalized_alnum_upper)`. Accepted for **login** (`/api/admin/auth/login/2fa`) and `/api/admin/account/2fa/disable`, **NEVER** accepted for `/wallet/send` (sending coins strictly requires a live 6-digit TOTP code!).
+
+| Method & Path | Auth | Request Body | Response (`200`/`201`) |
+| --- | --- | --- | --- |
+| `POST /api/admin/auth/login` | Public (rate-limited) | `{ "email", "password" }` | If 2FA disabled: `{ "requires_2fa": false, "user": { ..., "totp_enabled": false }, "csrf_token" }` + `Set-Cookie`. If 2FA enabled: **no cookie**, `{ "requires_2fa": true, "challenge_token", "expires_in_secs": 300 }`. |
+| `POST /api/admin/auth/login/2fa` | Public (rate-limited) | `{ "challenge_token", "code" }` (6-digit TOTP or recovery code) | Sets HttpOnly session cookie; returns `{ "user": { ..., "totp_enabled": true }, "csrf_token", "used_recovery_code": bool, "remaining_recovery_codes": i64 }`. |
+| `GET /api/admin/auth/me` | Session | — | `{ "user": { ..., "totp_enabled": bool }, "csrf_token", "stores": [...] }`. |
+| `GET /api/admin/account/2fa` | Session | — | `{ "totp_enabled": bool, "totp_enabled_at": string\|null, "remaining_recovery_codes": i64, "has_pending_setup": bool }`. |
+| `POST /api/admin/account/2fa/setup` | Session + CSRF | `{}` | `{ "secret_base32", "otpauth_uri", "issuer": "ScruplePay", "account", "digits": 6, "period_secs": 30 }`. |
+| `POST /api/admin/account/2fa/enable` | Session + CSRF | `{ "code": "123456" }` | `{ "totp_enabled": true, "recovery_codes": ["XXXXX-XXXXX", ...] }` (10 codes, shown ONCE). |
+| `POST /api/admin/account/2fa/disable` | Session + CSRF | `{ "password", "code" }` | `{ "totp_enabled": false }`. |
+| `POST /api/admin/account/2fa/recovery-codes/regenerate` | Session + CSRF | `{ "password", "code" }` (live TOTP) | `{ "recovery_codes": ["XXXXX-XXXXX", ...] }` (10 fresh codes, shown ONCE). |
+
+### 11.4 Hot Wallet & Send/Receive API Contract
+
+All endpoints live under `/api/admin/stores/{store_id}/wallet...` and require `AdminSession` (API keys can **never** create/import hot wallets or send coins).
+
+| Method & Path | Store Role | Request Body | Response |
+| --- | --- | --- | --- |
+| `GET .../wallet` | Viewer+ | — | Existing `WalletResponse` + `hot_wallet_initialized: bool`, `hot_wallet_backed_up: bool`, `hot_wallet_next_receive_index: u32\|null`, `hot_wallet_next_change_index: u32\|null`, `hot_wallet_address_count: i64`. |
+| `PUT .../wallet` | Owner / Admin + CSRF | `{ "wallet_mode": "address_pool" \| "static_address" \| "hot_wallet", ... }` | Updated `WalletResponse`. Switching to `hot_wallet` requires an initialized `store_hot_wallets` row. |
+| `POST .../wallet/hot/create` | Owner / Admin + CSRF | `{ "activate": true }` (optional, default `true`) | `201`: `{ "mnemonic": "24 words...", "first_address", "addr_hash", "wallet_mode", "mnemonic_backed_up": false }`. Mnemonic returned ONCE, never stored. |
+| `POST .../wallet/hot/import` | Owner / Admin + CSRF | `{ "mnemonic": "24 words...", "activate": true, "gap_limit": 20 }` | `201`: `{ "first_address", "discovered_receive_count", "discovered_change_count", "wallet_mode", "mnemonic_backed_up": true }`. Runs `seen_addresses` gap scan on even & odd indices. |
+| `POST .../wallet/hot/confirm-backup` | Owner / Admin + CSRF | `{}` | `200`: `{ "mnemonic_backed_up": true }`. |
+| `GET .../wallet/balance` | Viewer+ | — | `{ "wallet_mode", "can_send": bool, "confirmed_spendable_grains", "confirmed_spendable_xsl", "immature_grains", "immature_xsl", "unconfirmed_incoming_grains", "unconfirmed_incoming_xsl", "pending_outgoing_grains", "pending_outgoing_xsl", "total_grains", "total_xsl", "utxo_count", "spendable_utxo_count", "recommended_fee_per_byte" }`. Works for all 3 wallet modes (`can_send: true` only when hot wallet initialized). |
+| `GET .../wallet/receive` | Viewer+ | — | `{ "wallet_mode", "current_address": string\|null, "current_addr_hash": string\|null, "payment_uri": string\|null, "can_generate": bool, "addresses": [ { "id", "hd_index": u32\|null, "address", "addr_hash", "label", "assigned_invoice_id", "created_at" } ] }`. |
+| `POST .../wallet/receive` | Owner / Admin + CSRF | `{ "label": string\|null }` | `201` (hot wallet only): derives next unused even HD address via `spawn_blocking`, caches in `hot_wallet_addresses`, returns `{ "id", "hd_index", "address", "addr_hash", "label", "payment_uri", "created_at" }`. |
+| `GET .../wallet/transactions` | Viewer+ | — | `{ "items": [ { "txid", "direction", "amount_grains": i64, "amount_xsl", "fee_grains", "fee_xsl", "block_height": u64\|null, "timestamp": u64\|null, "confirmations", "coinbase", "status", "recipient_address": string\|null, "note": string\|null } ] }`. |
+| `POST .../wallet/estimate-fee` | Viewer+ | `{ "recipient_address", "amount_xsl"?: string, "amount_grains"?: u64, "fee_rate_grains_per_byte"?: u64 }` | `{ "tx_bytes", "fee_grains", "fee_xsl", "fee_rate_grains_per_byte", "input_count", "has_change", "change_grains", "change_xsl", "max_sendable_grains", "max_sendable_xsl" }`. |
+| `POST .../wallet/send` | Owner / Admin + CSRF + **Mandatory 2FA** | `{ "recipient_address", "amount_xsl"?: string, "amount_grains"?: u64, "fee_rate_grains_per_byte"?: u64, "fast_fluff"?: bool, "note"?: string, "totp_code": "123456" }` | `201`: `{ "txid", "recipient_address", "amount_grains", "amount_xsl", "fee_grains", "fee_xsl", "change_grains", "change_xsl", "tx_bytes", "fast_fluff" }`. |
+
+#### Hot-Wallet Invoice Allocation & Payment Watcher Behavior
+- When `store.wallet_mode == 'hot_wallet'` and an invoice is created (REST API, Admin UI, or MCP):
+  - First look for an unassigned, unused `hot_wallet_addresses` receive address (`is_change = 0 AND assigned_invoice_id IS NULL`) not already seen on-chain; if none available, derive a fresh even HD address via `tokio::task::spawn_blocking` outside the DB write transaction, verify unused via `seen_addresses`, then atomically cache it with `assigned_invoice_id = invoice.id`, increment `next_receive_index += 2`, and insert the invoice.
+- `PaymentWatcher` automatically watches hot-wallet invoices (via `invoices.payment_addr_hash`) AND reconciles `wallet_broadcasts` rows (`status = 'broadcast'`) against confirmed `address_history` so confirmed outgoing txs move to `status = 'confirmed'` and release their pending-spent outpoint locks.
+- Concurrent sends for the same store are serialized via an in-memory per-store async mutex map on `AppState` so two simultaneous sends cannot double-select the same UTXOs.
+
+#### Phase 2 Error Codes
+- `TOTP_REQUIRED` (`400`) — `totp_code` missing or malformed on send / 2FA verification.
+- `TOTP_INVALID` (`401`) — wrong or replayed TOTP code / invalid recovery code.
+- `TOTP_SETUP_REQUIRED` (`403`) — user attempted `/wallet/send` without 2FA enabled on their account.
+- `TOTP_ALREADY_ENABLED` (`409`) — `/account/2fa/setup` called when 2FA is already enabled.
+- `TOTP_NOT_PENDING` (`400`) — `/account/2fa/enable` called without a pending setup secret.
+- `TOTP_NOT_ENABLED` (`400`) — disable or regenerate called when 2FA is not enabled.
+- `AUTH_CHALLENGE_EXPIRED` (`401`) — missing, expired, consumed, or max-attempts-exceeded 2FA login challenge.
+- `HOT_WALLET_ALREADY_EXISTS` (`409`) — store already has an initialized hot wallet.
+- `HOT_WALLET_NOT_INITIALIZED` (`400`) — store does not have an initialized hot wallet.
+- `INVALID_MNEMONIC` (`400`) — invalid BIP-39 recovery phrase.
+- `INSUFFICIENT_FUNDS` (`400`) — insufficient mature, unspent, non-locked UTXOs for amount + fee.
+- `AMOUNT_BELOW_DUST` (`400`) — amount `< 5,000` grains (`DUST_FLOOR_GRAINS`).
+
+### 11.5 Phase B Parallel Worker Ownership Boundaries
+
+| Worker | Owned Paths (Exclusive Write) | Frozen Shared Contracts (Read-Only in Phase B) |
+| --- | --- | --- |
+| `scruple-tx` | `backend/src/scruple/**` (`hd.rs`, `tx.rs`, `gateway.rs`, `rpc.rs`, `address.rs`, `mod.rs`) | `backend/Cargo.toml`, `backend/src/types.rs`, `backend/src/traits.rs`, `backend/src/error.rs`, `docs/ARCHITECTURE.md` |
+| `core-wallet-2fa` | `backend/src/db/**`, `backend/src/auth/**`, `backend/src/core/**`, `backend/src/api/**`, `backend/src/mcp/**`, `backend/tests/**` | `backend/Cargo.toml`, `backend/migrations/**`, `backend/src/types.rs`, `backend/src/traits.rs`, `backend/src/scruple/{hd,tx,address}.rs`, `docs/ARCHITECTURE.md` |
+| `ui-wallet-2fa` | `frontend/**` | `docs/ARCHITECTURE.md` |
+| `devops-2` | `Dockerfile`, `README.md`, `docker-compose.yml`, `.env.example` | `docs/ARCHITECTURE.md`, `backend/Cargo.toml` |
+
+#### Shared Contract Stability Rules (Phase B)
+- `backend/Cargo.toml`, `Cargo.lock`, `backend/migrations/0002_hot_wallet_and_2fa.sql`, `backend/src/types.rs`, `backend/src/traits.rs`, and the public signatures in `backend/src/scruple/{hd,tx}.rs` are **frozen** in Phase A.
+- `scruple-tx` implements the bodies of `scruple::hd::*`, `scruple::tx::*`, and `RpcScrupleGateway::{utxos, mempool_fee_rate, submit_tx}` plus unit tests and an ignored/runnable live devnet end-to-end spend test against `/home/barry/Projects/scruple/target/release/scruple`.
+- `core-wallet-2fa` builds TOTP 2FA, login challenges, recovery codes, hot-wallet lifecycle, balance/receive/transactions/fee-estimate/2FA-enforced send, hot-wallet invoice allocation, watcher broadcast reconciliation, and full integration tests using the frozen `scruple::{hd,tx}` and `ScrupleGateway` contracts.
+- `ui-wallet-2fa` builds the 2FA login challenge step, Account Security (2FA setup QR/URI, confirm, recovery codes modal, disable/regenerate), and full Wallet Send / Receive / Balance / Tx History + Hot Wallet Create (with 24-word backup confirmation) & Import UI strictly against Sections 11.3–11.4.
+
