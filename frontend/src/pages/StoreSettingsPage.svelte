@@ -13,7 +13,7 @@
   // Store settings form
   let name = $state('');
   let slug = $state('');
-  let requiredConfirmations = $state(1);
+  let requiredConfirmations = $state(0);
   let defaultExpirySecs = $state(900);
   let underpaymentToleranceXsl = $state('0');
   let lowPoolThreshold = $state(20);
@@ -204,7 +204,7 @@
                 bind:value={requiredConfirmations}
               />
               <span class="field-hint">
-                Default 1 (~5 min). 0-conf settles immediately only if no double-spend proof exists.
+                Default 0 (instant 0-conf settlement using Scruple's FSS-RBF and double-spend proof protection). Raise to 1–6+ (~5 min/block) for high-value orders.
               </span>
             </div>
 

@@ -197,7 +197,7 @@ pub async fn initial_setup(
             slug,
             brand_color: "#0f766e".to_string(),
             default_expiry_secs: 900,
-            required_confirmations: 1,
+            required_confirmations: 0,
             underpayment_tolerance_grains: 0,
             logo_url: None,
             default_redirect_url: None,
@@ -1038,7 +1038,7 @@ pub async fn create_store(
             "default_expiry_secs must be between 60 and 86400",
         ));
     }
-    let required_confirmations = req.required_confirmations.unwrap_or(1);
+    let required_confirmations = req.required_confirmations.unwrap_or(0);
     if !(0..=12).contains(&required_confirmations) {
         return Err(AppError::bad_request(
             "INVALID_CONFIRMATIONS",

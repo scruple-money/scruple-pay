@@ -47,7 +47,7 @@
   );
 
   const requiredConfs = $derived(
-    invoice ? Math.max(invoice.required_confirmations, invoice.double_spend_detected ? 1 : 0) : 1
+    invoice ? Math.max(invoice.required_confirmations, invoice.double_spend_detected ? 1 : 0) : 0
   );
 
   const confProgressPct = $derived.by(() => {
@@ -360,7 +360,7 @@
               </p>
             {:else}
               <p class="text-xs muted" style="text-align: center;">
-                Instant zero-confirmation settlement enabled (protected by double-spend checks).
+                Instant zero-confirmation settlement enabled (protected by FSS-RBF &amp; double-spend proofs).
               </p>
             {/if}
           {:else if invoice.status === 'processing'}
@@ -387,20 +387,22 @@
             </div>
 
             <!-- Confirmation progress bar -->
-            <div class="conf-card">
-              <div class="row" style="justify-content: space-between; margin-bottom: 8px;">
-                <span class="text-xs muted">Confirmation Progress</span>
-                <span class="mono text-sm tabular" style="font-weight: 600;">
-                  {invoice.confirmations} / {requiredConfs}
-                </span>
+            {#if requiredConfs > 0}
+              <div class="conf-card">
+                <div class="row" style="justify-content: space-between; margin-bottom: 8px;">
+                  <span class="text-xs muted">Confirmation Progress</span>
+                  <span class="mono text-sm tabular" style="font-weight: 600;">
+                    {invoice.confirmations} / {requiredConfs}
+                  </span>
+                </div>
+                <div class="progress-track" role="progressbar" aria-valuenow={confProgressPct} aria-valuemin={0} aria-valuemax={100}>
+                  <div class="progress-fill" style={`width: ${Math.max(12, confProgressPct)}%;`}></div>
+                </div>
+                <p class="text-xs muted" style="margin-top: 8px;">
+                  Scruple blocks average 5 minutes. You can safely keep this tab open for automatic updates.
+                </p>
               </div>
-              <div class="progress-track" role="progressbar" aria-valuenow={confProgressPct} aria-valuemin={0} aria-valuemax={100}>
-                <div class="progress-fill" style={`width: ${Math.max(12, confProgressPct)}%;`}></div>
-              </div>
-              <p class="text-xs muted" style="margin-top: 8px;">
-                Scruple blocks average 5 minutes. You can safely keep this tab open for automatic updates.
-              </p>
-            </div>
+            {/if}
           {:else if invoice.status === 'settled'}
             <div class="center-block" style="padding: 10px 0;">
               <div class="state-icon state-icon-success" aria-hidden="true">
@@ -408,7 +410,7 @@
                   <polyline points="20 6 9 17 4 12"></polyline>
                 </svg>
               </div>
-              <h2 style="font-size: 19px;">Payment confirmed</h2>
+              <h2 style="font-size: 19px;">{invoice.confirmations > 0 ? 'Payment confirmed' : 'Payment received'}</h2>
               <p class="text-sm muted">
                 <strong class="tabular">{invoice.received_xsl} XSL</strong> settled
                 {#if invoice.settled_at}
@@ -423,7 +425,15 @@
             <div class="receipt-grid text-sm">
               <div class="receipt-row">
                 <span class="muted">Confirmations</span>
-                <span class="mono tabular">{invoice.confirmations} / {invoice.required_confirmations}</span>
+                {#if requiredConfs === 0}
+                  <span class="mono tabular">
+                    {invoice.confirmations > 0
+                      ? `${invoice.confirmations} (0-conf instant)`
+                      : '0-conf instant'}
+                  </span>
+                {:else}
+                  <span class="mono tabular">{invoice.confirmations} / {requiredConfs}</span>
+                {/if}
               </div>
               {#if invoice.order_id}
                 <div class="receipt-row">

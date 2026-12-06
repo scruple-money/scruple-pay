@@ -171,7 +171,13 @@ pub async fn openapi_json(State(state): State<AppState>) -> Json<Value> {
                         "payment_uri": { "type": "string" },
                         "checkout_url": { "type": "string" },
                         "confirmations": { "type": "integer" },
-                        "required_confirmations": { "type": "integer" },
+                        "required_confirmations": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 12,
+                            "default": 0,
+                            "description": "Minimum confirmations required to settle (default 0 for instant 0-conf settlement backed by FSS-RBF and double-spend proofs; automatically raised to >=1 if a double-spend proof is detected)."
+                        },
                         "status": { "type": "string", "enum": ["new", "processing", "settled", "expired", "invalid"] },
                         "status_reason": { "type": ["string", "null"] },
                         "double_spend_detected": { "type": "boolean" },

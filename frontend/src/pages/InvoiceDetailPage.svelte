@@ -33,6 +33,9 @@
   const canInvalidate = $derived(
     invoice !== null && invoice.status !== 'settled' && invoice.status !== 'invalid'
   );
+  const effectiveRequiredConfs = $derived(
+    invoice ? Math.max(invoice.required_confirmations, invoice.double_spend_detected ? 1 : 0) : 0
+  );
 
   async function loadInvoice(sid: string, id: string) {
     loading = true;
@@ -155,9 +158,16 @@
             <dd>{invoice.description || '—'}</dd>
           </div>
           <div class="kv-row">
-            <dt>Required Confirmations</dt>
+            <dt>Confirmations</dt>
             <dd class="mono tabular">
-              {invoice.confirmations ?? 0} / {invoice.required_confirmations}
+              {#if effectiveRequiredConfs === 0}
+                {invoice.confirmations ?? 0} <span class="muted">(0-conf instant)</span>
+              {:else}
+                {invoice.confirmations ?? 0} / {effectiveRequiredConfs}
+                {#if invoice.double_spend_detected && invoice.required_confirmations === 0}
+                  <span class="muted">(raised from 0 due to DS-proof)</span>
+                {/if}
+              {/if}
             </dd>
           </div>
           {#if invoice.status_reason}

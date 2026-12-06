@@ -720,9 +720,47 @@ async fn test_watcher_transitions_dsproof_blocking_and_expiry() {
     let h = TestHarness::new(false).await;
     let (cookie, csrf, store_id) = h.bootstrap_admin().await;
 
+    let (addr0, hash0) = devnet_addr(0x50, ADDR_VERSION_V1);
     let (addr1, hash1) = devnet_addr(0x51, ADDR_VERSION_V1);
     let (addr2, hash2) = devnet_addr(0x52, ADDR_VERSION_V1);
     let (addr3, hash3) = devnet_addr(0x53, ADDR_VERSION_V1);
+
+    // Verify bootstrapped store defaults to required_confirmations = 0
+    let (status, _, initial_store) = h
+        .send(
+            Request::builder()
+                .uri(format!("/api/admin/stores/{store_id}"))
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        initial_store["required_confirmations"], 0,
+        "bootstrapped store must default to 0 confirmations"
+    );
+
+    // Verify newly created store via POST /api/admin/stores also defaults to required_confirmations = 0
+    let (status, _, extra_store) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/stores")
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "name": "Zero Conf Default Store" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        extra_store["required_confirmations"], 0,
+        "newly created store must default to 0 confirmations"
+    );
 
     let (status, _, _) = h
         .send(
@@ -733,15 +771,15 @@ async fn test_watcher_transitions_dsproof_blocking_and_expiry() {
                 .header("x-csrf-token", &csrf)
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    json!({ "addresses": [&addr1, &addr2, &addr3] }).to_string(),
+                    json!({ "addresses": [&addr0, &addr1, &addr2, &addr3] }).to_string(),
                 ))
                 .unwrap(),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
 
-    // 1. Standard 1-conf invoice: new -> processing -> settled
-    let (status, _, inv1) = h
+    // 1. Default 0-conf instant settlement on clean mempool payment
+    let (status, _, inv0) = h
         .send(
             Request::builder()
                 .method(Method::POST)
@@ -749,18 +787,18 @@ async fn test_watcher_transitions_dsproof_blocking_and_expiry() {
                 .header(COOKIE, &cookie)
                 .header("x-csrf-token", &csrf)
                 .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({ "amount_xsl": "1" }).to_string()))
+                .body(Body::from(json!({ "amount_xsl": "0.75" }).to_string()))
                 .unwrap(),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED);
-    let inv1_id = inv1["id"].as_str().unwrap().to_string();
+    assert_eq!(inv0["required_confirmations"], 0);
+    let inv0_id = inv0["id"].as_str().unwrap().to_string();
 
-    // Mempool tx arrives (0 confs)
     h.gateway.set_history(vec![AddressHistoryItem {
-        txid: "tx_norm_1".to_string(),
+        txid: "tx_zero_conf_clean".to_string(),
         direction: "receive".to_string(),
-        amount: 100_000_000,
+        amount: 75_000_000,
         fee: 500,
         block_height: None,
         timestamp: None,
@@ -768,74 +806,35 @@ async fn test_watcher_transitions_dsproof_blocking_and_expiry() {
         coinbase: false,
         wallet_outputs: vec![AddressHistoryOutput {
             out_index: 0,
-            addr_hash: hash1.clone(),
-            amount: 100_000_000,
+            addr_hash: hash0,
+            amount: 75_000_000,
         }],
     }]);
 
     let watcher = h.watcher();
     watcher.tick().await.unwrap();
 
-    let (status, _, chk1) = h
+    let (status, _, chk0) = h
         .send(
             Request::builder()
-                .uri(format!("/api/v1/checkout/{inv1_id}"))
+                .uri(format!("/api/v1/checkout/{inv0_id}"))
                 .body(Body::empty())
                 .unwrap(),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(chk1["status"], "processing");
-    assert_eq!(chk1["received_grains"], 100_000_000);
-    assert_eq!(chk1["confirmed_grains"], 0);
+    assert_eq!(
+        chk0["status"], "settled",
+        "clean 0-conf mempool payment must settle immediately by default"
+    );
+    assert_eq!(chk0["required_confirmations"], 0);
+    assert_eq!(chk0["received_grains"], 75_000_000);
+    assert_eq!(chk0["confirmed_grains"], 75_000_000);
+    assert_eq!(chk0["double_spend_detected"], false);
+    assert!(chk0["paid_at"].is_string());
+    assert!(chk0["settled_at"].is_string());
 
-    // Block confirms tx (1 conf) -> settled
-    h.gateway.set_history(vec![AddressHistoryItem {
-        txid: "tx_norm_1".to_string(),
-        direction: "receive".to_string(),
-        amount: 100_000_000,
-        fee: 500,
-        block_height: Some(101),
-        timestamp: Some(Utc::now().timestamp() as u64),
-        confirmations: 1,
-        coinbase: false,
-        wallet_outputs: vec![AddressHistoryOutput {
-            out_index: 0,
-            addr_hash: hash1.clone(),
-            amount: 100_000_000,
-        }],
-    }]);
-    watcher.tick().await.unwrap();
-
-    let (_, _, chk1_settled) = h
-        .send(
-            Request::builder()
-                .uri(format!("/api/v1/checkout/{inv1_id}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-    assert_eq!(chk1_settled["status"], "settled");
-    assert_eq!(chk1_settled["confirmed_grains"], 100_000_000);
-    assert!(chk1_settled["settled_at"].is_string());
-
-    // 2. 0-conf double-spend blocking!
-    let (status, _, _) = h
-        .send(
-            Request::builder()
-                .method(Method::PATCH)
-                .uri(format!("/api/admin/stores/{store_id}"))
-                .header(COOKIE, &cookie)
-                .header("x-csrf-token", &csrf)
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({ "required_confirmations": 0 }).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK);
-
+    // 2. 0-conf double-spend blocking STILL blocks settlement on default 0-conf store!
     let (status, _, inv2) = h
         .send(
             Request::builder()
@@ -849,6 +848,7 @@ async fn test_watcher_transitions_dsproof_blocking_and_expiry() {
         )
         .await;
     assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(inv2["required_confirmations"], 0);
     let inv2_id = inv2["id"].as_str().unwrap().to_string();
 
     h.gateway.set_history(vec![AddressHistoryItem {
@@ -862,7 +862,7 @@ async fn test_watcher_transitions_dsproof_blocking_and_expiry() {
         coinbase: false,
         wallet_outputs: vec![AddressHistoryOutput {
             out_index: 0,
-            addr_hash: hash2.clone(),
+            addr_hash: hash1.clone(),
             amount: 50_000_000,
         }],
     }]);
@@ -901,7 +901,7 @@ async fn test_watcher_transitions_dsproof_blocking_and_expiry() {
         coinbase: false,
         wallet_outputs: vec![AddressHistoryOutput {
             out_index: 0,
-            addr_hash: hash2.clone(),
+            addr_hash: hash1,
             amount: 50_000_000,
         }],
     }]);
@@ -918,7 +918,102 @@ async fn test_watcher_transitions_dsproof_blocking_and_expiry() {
         .await;
     assert_eq!(chk2_after["status"], "settled");
 
-    // 3. Expiry and late-payment grace window (expired -> invalid paid_after_expiry)
+    // 3. Explicit 1-conf invoice: new -> processing -> settled
+    let (status, _, _) = h
+        .send(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/admin/stores/{store_id}"))
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "required_confirmations": 1 }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, inv1) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/stores/{store_id}/invoices"))
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "amount_xsl": "1" }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(inv1["required_confirmations"], 1);
+    let inv1_id = inv1["id"].as_str().unwrap().to_string();
+
+    // Mempool tx arrives (0 confs) -> processing
+    h.gateway.set_history(vec![AddressHistoryItem {
+        txid: "tx_norm_1".to_string(),
+        direction: "receive".to_string(),
+        amount: 100_000_000,
+        fee: 500,
+        block_height: None,
+        timestamp: None,
+        confirmations: 0,
+        coinbase: false,
+        wallet_outputs: vec![AddressHistoryOutput {
+            out_index: 0,
+            addr_hash: hash2.clone(),
+            amount: 100_000_000,
+        }],
+    }]);
+
+    watcher.tick().await.unwrap();
+
+    let (status, _, chk1) = h
+        .send(
+            Request::builder()
+                .uri(format!("/api/v1/checkout/{inv1_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(chk1["status"], "processing");
+    assert_eq!(chk1["received_grains"], 100_000_000);
+    assert_eq!(chk1["confirmed_grains"], 0);
+
+    // Block confirms tx (1 conf) -> settled
+    h.gateway.set_history(vec![AddressHistoryItem {
+        txid: "tx_norm_1".to_string(),
+        direction: "receive".to_string(),
+        amount: 100_000_000,
+        fee: 500,
+        block_height: Some(101),
+        timestamp: Some(Utc::now().timestamp() as u64),
+        confirmations: 1,
+        coinbase: false,
+        wallet_outputs: vec![AddressHistoryOutput {
+            out_index: 0,
+            addr_hash: hash2,
+            amount: 100_000_000,
+        }],
+    }]);
+    watcher.tick().await.unwrap();
+
+    let (_, _, chk1_settled) = h
+        .send(
+            Request::builder()
+                .uri(format!("/api/v1/checkout/{inv1_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(chk1_settled["status"], "settled");
+    assert_eq!(chk1_settled["confirmed_grains"], 100_000_000);
+    assert!(chk1_settled["settled_at"].is_string());
+
+    // 4. Expiry and late-payment grace window (expired -> invalid paid_after_expiry)
     let (status, _, inv3) = h
         .send(
             Request::builder()
@@ -1225,7 +1320,7 @@ async fn test_checkout_sse_stream_emits_initial_and_live_updates() {
         .unwrap();
     let second_text = String::from_utf8_lossy(&second_chunk);
     assert!(second_text.contains("event: invoice"));
-    assert!(second_text.contains("\"status\":\"processing\""));
+    assert!(second_text.contains("\"status\":\"settled\""));
 }
 
 #[tokio::test]
@@ -1505,6 +1600,11 @@ async fn test_healthz_openapi_and_spa_fallback() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["openapi"], "3.1.0");
+    assert_eq!(
+        body["components"]["schemas"]["InvoiceResponse"]["properties"]["required_confirmations"]
+            ["default"],
+        0
+    );
 
     // Unknown /api/* returns JSON 404 (not SPA index.html)
     let (status, _, body) = h

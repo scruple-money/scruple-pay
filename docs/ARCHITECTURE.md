@@ -29,7 +29,7 @@ ScruplePay is an open-source, self-hosted, non-custodial payment processor and h
 - **Atomic Unit**: `grains` — `1 XSL = 100,000,000 grains` (8 decimal places, stored as `i64` in SQLite / `u64` in domain logic, formatted as exact decimal strings in JSON & UI to avoid JS float precision loss).
 - **Dust Floor**: `5,000 grains` (`0.00005 XSL`). Invoice creation rejects amounts below `5,000 grains`.
 - **Block Time**: `300s` (5 minutes) on `mainnet`, `testnet`, and `devnet`.
-- **Confirmations**: Default store setting = `1` confirmation (~5 min). Configurable from `0` (accepts 0-conf only when no double-spend proof exists) up to `12`.
+- **Confirmations**: Default store setting = `0` confirmations (instant 0-conf settlement backed by Scruple's FSS-RBF mempool policy and double-spend proof monitoring; blocked whenever any double-spend proof exists). Configurable from `0` up to `12` (~5 min per block) per store for high-value orders.
 - **Addresses**:
   - `v1` single-sig (SQIsign Round-3 Level 1): `addr_hash = BLAKE3("scruple-addr-v1" || pk_83)` (`addr_version = 1`).
   - `v2` native M-of-N multisig (`1 <= M <= N <= 15`): `addr_hash = BLAKE3("scruple-addr-v2" || M || N || sorted_pks)` (`addr_version = 2`).
@@ -128,7 +128,7 @@ Initial migration lives at `backend/migrations/0001_initial_schema.sql`.
    - `static_addr_version INTEGER` (`1` or `2`)
    - `low_pool_threshold INTEGER NOT NULL DEFAULT 20`
    - `default_expiry_secs INTEGER NOT NULL DEFAULT 900` (15 minutes, range 60..86400)
-   - `required_confirmations INTEGER NOT NULL DEFAULT 1` (range 0..12)
+   - `required_confirmations INTEGER NOT NULL DEFAULT 1` (range 0..12; application store-creation default is `0`, while legacy SQL schema default remains `1` for migration checksum compatibility)
    - `underpayment_tolerance_grains INTEGER NOT NULL DEFAULT 0`
    - `brand_color TEXT NOT NULL DEFAULT '#0f766e'`
    - `logo_url TEXT`
@@ -321,7 +321,7 @@ Where `min_due = amount_grains.saturating_sub(store.underpayment_tolerance_grain
     "status": "new",
     "status_reason": null,
     "confirmations": 0,
-    "required_confirmations": 1,
+    "required_confirmations": 0,
     "double_spend_detected": false,
     "overpaid": false,
     "redirect_url": "https://shop.example.com/thanks",

@@ -14,7 +14,7 @@ ScruplePay runs as a single Rust binary backed by SQLite (WAL mode) and a compil
 
 ## Features
 
-- **Hosted Checkout (`/i/:id`)**: Offline QR rendering (`scruple:<addr>?amount=<xsl>`), copyable address and exact `XSL` amount, live Server-Sent Events (SSE) payment & confirmation updates, expiry countdown, double-spend warning, and automatic merchant redirect.
+- **Hosted Checkout (`/i/:id`)**: Offline QR rendering (`scruple:<addr>?amount=<xsl>`), copyable address and exact `XSL` amount, instant 0-conf settlement by default (configurable `0–12`), live Server-Sent Events (SSE) payment & confirmation updates, expiry countdown, double-spend warning, and automatic merchant redirect.
 - **Three Flexible Wallet Modes (Per Store)**:
   - **Watch-Only Address Pool (Recommended Cold Wallet)**: Zero private keys on the server. Bulk-import pre-generated offline Bech32m (`xsl1p...` / `txsl1p...` / `dxsl1p...`) or legacy hex addresses; validates checksums, rejects previously seen on-chain/mempool addresses via `seen_addresses`, assigns one fresh address per invoice, and alerts on low pool counts.
   - **Watch-Only Static Address / Native `v2` Multisig Vault**: Zero private keys on the server. Receive directly into a single cold address (`xsl1p...`) or native M-of-N SQIsign multisig vault (`xsl1z...`), with automatic unique-amount conflict enforcement across concurrent invoices.
@@ -188,7 +188,7 @@ curl -sS "http://localhost:8080/api/v1/stores/${STORE_ID}/invoices/${INVOICE_ID}
   -H "Authorization: Bearer sp_your_api_key_here"
 ```
 
-Invoice statuses: `new` -> `processing` (mempool / confirming) -> `settled` (confirmed), `expired`, or `invalid` (`underpaid`, `paid_after_expiry`, `payment_dropped`).
+Invoice statuses: `new` -> `processing` (mempool / confirming) -> `settled` (settled immediately at 0-conf by default, or once `required_confirmations` is reached), `expired`, or `invalid` (`underpaid`, `paid_after_expiry`, `payment_dropped`).
 
 ---
 
@@ -301,7 +301,7 @@ ScruplePay exposes a native Model Context Protocol server at `POST /mcp` (JSON-R
 - **Encryption at Rest**: Hot-wallet master seeds, TOTP 2FA secrets, webhook signing secrets, and external node RPC tokens are encrypted with AES-256-GCM using a unique random 96-bit nonce per value.
 - **Session, 2FA & Credential Hygiene**: Argon2id password hashing (minimum 12 characters), SHA-256 hashed session tokens, API keys, and single-use 2FA recovery codes in SQLite, atomic TOTP anti-replay protection, `HttpOnly; SameSite=Lax` cookies (+ `Secure` on HTTPS), constant-time `X-CSRF-Token` validation on mutating admin routes, and per-IP token-bucket rate limiting. API keys and MCP endpoints can never access wallet seeds or send coins.
 - **SSRF Protection**: Webhook URLs are DNS-resolved prior to connection, verified against loopback/RFC1918/link-local/CGNAT/ULA/metadata denylists, IP-pinned on the HTTP client to prevent DNS rebinding, and sent with redirects disabled (`SCRUPLEPAY_ALLOW_LOCAL_WEBHOOKS=true` opts out for local dev only).
-- **Double-Spend Protection**: Monitors `dsproofs` from the Scruple node; invoices with `double_spend_detected` are never allowed to settle at 0-conf and require at least 1 on-chain confirmation.
+- **Zero-Confirmation & Double-Spend Protection**: New stores default to `required_confirmations = 0` for instant settlement backed by Scruple's FSS-RBF mempool policy and `dsproofs` monitoring. Invoices with `double_spend_detected` are never allowed to settle at 0-conf and require at least 1 on-chain confirmation; merchants can raise `required_confirmations` (`1–12`) per store for high-value orders.
 - **Container Hardening**: Both containers run as non-root UID/GID `1000:1000` with `cap_drop: [ALL]` and `no-new-privileges:true`, and the node RPC port is never published outside the internal Docker bridge network.
 
 ---
