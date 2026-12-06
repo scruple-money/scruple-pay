@@ -1705,7 +1705,7 @@ dependencies = [
  "argon2",
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bip39",
  "blake3",
  "chrono",
