@@ -33,7 +33,10 @@ pub fn validate_webhook_events(events: &[String]) -> Result<Vec<String>, String>
                 ALL_WEBHOOK_EVENTS.join(", ")
             ));
         }
-        if !normalized.iter().any(|existing: &String| existing == trimmed) {
+        if !normalized
+            .iter()
+            .any(|existing: &String| existing == trimmed)
+        {
             normalized.push(trimmed.to_string());
         }
     }
@@ -73,7 +76,11 @@ mod tests {
 
     #[test]
     fn hmac_signing_and_verification() {
-        let sig = sign_webhook_payload("whsec_test123", 1700000000, r#"{"event":"invoice.settled"}"#);
+        let sig = sign_webhook_payload(
+            "whsec_test123",
+            1700000000,
+            r#"{"event":"invoice.settled"}"#,
+        );
         assert!(sig.starts_with("sha256="));
         assert_eq!(sig.len(), 7 + 64);
         assert!(verify_webhook_signature(

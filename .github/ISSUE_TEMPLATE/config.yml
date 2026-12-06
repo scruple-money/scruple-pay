@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability (Private)
+    url: https://github.com/scruple-money/scruple-pay/security/advisories/new
+    about: Do NOT open public issues for security bugs. Use GitHub Security Advisories for private disclosure.
+  - name: Upstream Scruple Node & Wallet
+    url: https://github.com/scruple-money/scruple
+    about: Report protocol, consensus, P2P, or upstream scruple CLI/GUI issues in the main Scruple repository.

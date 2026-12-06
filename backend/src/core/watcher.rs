@@ -56,7 +56,6 @@ impl PaymentWatcher {
     }
 
     async fn reconcile_invoices(&self, watchable: Vec<InvoiceRow>) -> AppResult<()> {
-
         // Load unique stores referenced by watchable invoices.
         let mut stores: HashMap<String, StoreRow> = HashMap::new();
         for inv in &watchable {
@@ -239,9 +238,8 @@ impl PaymentWatcher {
                 let key = b.txid.to_ascii_lowercase();
                 if let Some(&confs) = tx_confs.get(&key) {
                     if confs >= 1 {
-                        let _ =
-                            repo::update_wallet_broadcast_status(&self.db, &b.id, "confirmed")
-                                .await;
+                        let _ = repo::update_wallet_broadcast_status(&self.db, &b.id, "confirmed")
+                            .await;
                     }
                 } else if let Some(created_at) = repo::parse_rfc3339(&b.created_at) {
                     if created_at <= drop_cutoff {
@@ -383,7 +381,10 @@ impl PaymentWatcher {
 
             // On non-terminal invoices (`new`/`processing`), remove any previously recorded payment
             // that is no longer returned by `address_history` (covers dropped mempool txs AND reorged-out blocks).
-            if matches!(current_status, InvoiceStatus::New | InvoiceStatus::Processing) {
+            if matches!(
+                current_status,
+                InvoiceStatus::New | InvoiceStatus::Processing
+            ) {
                 for prev in &existing_payments {
                     let key = (prev.txid.clone(), prev.out_index);
                     if !seen_current_outputs.contains(&key) {
@@ -401,9 +402,9 @@ impl PaymentWatcher {
 
         let payments = repo::list_invoice_payments(&self.db, &invoice.id).await?;
 
-        let received_grains: u64 = payments
-            .iter()
-            .fold(0u64, |acc, p| acc.saturating_add(p.amount_grains.max(0) as u64));
+        let received_grains: u64 = payments.iter().fold(0u64, |acc, p| {
+            acc.saturating_add(p.amount_grains.max(0) as u64)
+        });
 
         let double_spend_detected = invoice.double_spend_detected != 0
             || payments.iter().any(|p| p.double_spend_detected != 0)
@@ -419,7 +420,9 @@ impl PaymentWatcher {
         let confirmed_grains: u64 = payments
             .iter()
             .filter(|p| (p.confirmations.max(0) as u64) >= effective_required_confs)
-            .fold(0u64, |acc, p| acc.saturating_add(p.amount_grains.max(0) as u64));
+            .fold(0u64, |acc, p| {
+                acc.saturating_add(p.amount_grains.max(0) as u64)
+            });
 
         let now_dt = Utc::now();
         let now_str = repo::format_rfc3339(now_dt);
@@ -437,7 +440,8 @@ impl PaymentWatcher {
         match current_status {
             InvoiceStatus::New => {
                 if !is_expired_time {
-                    if confirmed_grains > 0 && confirmed_grains >= min_due && !double_spend_detected {
+                    if confirmed_grains > 0 && confirmed_grains >= min_due && !double_spend_detected
+                    {
                         new_status = InvoiceStatus::Settled;
                         if paid_at.is_none() {
                             paid_at = Some(now_str.clone());

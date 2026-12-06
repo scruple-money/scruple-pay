@@ -1,5 +1,13 @@
 # ScruplePay
 
+[![CI](https://img.shields.io/github/actions/workflow/status/scruple-money/scruple-pay/ci.yml?branch=main&label=CI)](https://github.com/scruple-money/scruple-pay/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-1.80%2B-orange.svg?logo=rust)](backend/Cargo.toml)
+[![Svelte 5](https://img.shields.io/badge/svelte-5-ff3e00.svg?logo=svelte)](frontend/package.json)
+[![Docker](https://img.shields.io/badge/docker-ready-2496ed.svg?logo=docker)](Dockerfile)
+
+[Architecture](docs/ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [License](LICENSE)
+
 Self-hosted payment processor and hosted checkout server for the **Scruple (`XSL` / `℈`)** cryptocurrency.
 
 ScruplePay runs as a single Rust binary backed by SQLite (WAL mode) and a compiled Svelte 5 frontend, integrating with an embedded or external upstream `scruple` validating node (`v0.0.2`, unmodified). Choose strictly non-custodial **watch-only cold wallets** (zero private keys on the server) or an **optional per-store hot wallet** with 24-word BIP-39 HD auto-derivation, built-in Send/Receive, and mandatory TOTP 2FA protection.
@@ -309,7 +317,7 @@ ScruplePay exposes a native Model Context Protocol server at `POST /mcp` (JSON-R
 ### One-Command Devnet Launch
 
 ```bash
-# Optionally override SCRUPLE_BIN if not at /home/barry/Projects/scruple/target/release/scruple
+# Optionally set SCRUPLE_BIN if `scruple` is not in PATH or ../scruple/target/release/scruple
 ./scripts/dev-local.sh
 ```
 
@@ -328,18 +336,26 @@ npm run dev
 ### Verification Commands
 
 ```bash
-# Backend checks & tests
-cargo check --all-targets
-cargo test
-cargo clippy --all-targets
+# Backend formatting, lints & tests
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
 
 # Frontend typecheck & production bundle
 cd frontend && npm run check && npm run build
+
+# Docker Compose validation
+docker compose config --quiet
+docker compose -f docker-compose.external-node.yml config --quiet
 ```
 
 ---
 
-## Documentation & License
+## Documentation, Community & License
 
-- Detailed system design, DB schema, invoice state machine, and API contracts: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
-- Licensed under the [MIT License](LICENSE).
+- **Architecture & API Contracts:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+- **Contributing Guide:** [`CONTRIBUTING.md`](CONTRIBUTING.md)
+- **Security Policy:** [`SECURITY.md`](SECURITY.md)
+- **Code of Conduct:** [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md)
+- **Release History:** [`CHANGELOG.md`](CHANGELOG.md)
+- **License:** [MIT License](LICENSE)

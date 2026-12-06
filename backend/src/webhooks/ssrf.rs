@@ -184,7 +184,9 @@ mod tests {
 
         assert!(!is_blocked_ip("93.184.216.34".parse().unwrap()));
         assert!(!is_blocked_ip("1.1.1.1".parse().unwrap()));
-        assert!(!is_blocked_ip("2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()));
+        assert!(!is_blocked_ip(
+            "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()
+        ));
     }
 
     #[test]

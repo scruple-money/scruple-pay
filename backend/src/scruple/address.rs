@@ -73,8 +73,7 @@ fn convert_bits(data: &[u8], from_bits: u32, to_bits: u32, pad: bool) -> Result<
     let mut acc: u32 = 0;
     let mut bits: u32 = 0;
     let maxv: u32 = (1u32 << to_bits) - 1;
-    let mut out =
-        Vec::with_capacity((data.len() * from_bits as usize).div_ceil(to_bits as usize));
+    let mut out = Vec::with_capacity((data.len() * from_bits as usize).div_ceil(to_bits as usize));
     for &val in data {
         let v = u32::from(val);
         if (v >> from_bits) != 0 {
@@ -336,10 +335,11 @@ mod tests {
         // Mixed case rejected
         let mut mixed = mainnet_v1.clone().into_bytes();
         mixed[0] = mixed[0].to_ascii_uppercase();
-        assert!(
-            parse_and_validate_address(&String::from_utf8(mixed).unwrap(), ScrupleNetwork::Mainnet)
-                .is_err()
-        );
+        assert!(parse_and_validate_address(
+            &String::from_utf8(mixed).unwrap(),
+            ScrupleNetwork::Mainnet
+        )
+        .is_err());
 
         // Single-char typo in payload or checksum rejected
         for pos in [4, 15, mainnet_v1.len() - 3, mainnet_v1.len() - 1] {
@@ -378,10 +378,11 @@ mod tests {
         // Unknown HRP, empty, non-ASCII, invalid charset characters
         assert!(parse_and_validate_address("", ScrupleNetwork::Mainnet).is_err());
         assert!(parse_and_validate_address("   ", ScrupleNetwork::Mainnet).is_err());
-        assert!(
-            parse_and_validate_address("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", ScrupleNetwork::Mainnet)
-                .is_err()
-        );
+        assert!(parse_and_validate_address(
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            ScrupleNetwork::Mainnet
+        )
+        .is_err());
         assert!(parse_and_validate_address("xsl1short", ScrupleNetwork::Mainnet).is_err());
         assert!(parse_and_validate_address("xsl1\u{00e9}", ScrupleNetwork::Mainnet).is_err());
     }
@@ -393,7 +394,10 @@ mod tests {
 
         for (ver, legacy_str) in [
             (ADDR_VERSION_V1, format!("xsl1:{hex64}")),
-            (ADDR_VERSION_V2, format!("xsl2:{}", hex64.to_ascii_uppercase())),
+            (
+                ADDR_VERSION_V2,
+                format!("xsl2:{}", hex64.to_ascii_uppercase()),
+            ),
         ] {
             for net in [
                 ScrupleNetwork::Mainnet,
@@ -413,22 +417,47 @@ mod tests {
         }
 
         // Non-canonical and malformed legacy variants (mirrors scruple/src/crypto.rs tests)
-        assert!(parse_and_validate_address(&format!("xsl+1:{hex64}"), ScrupleNetwork::Mainnet).is_err());
-        assert!(parse_and_validate_address(&format!("xsl01:{hex64}"), ScrupleNetwork::Mainnet).is_err());
-        assert!(parse_and_validate_address(&format!("xsl02:{hex64}"), ScrupleNetwork::Mainnet).is_err());
-        assert!(parse_and_validate_address(&format!("xsl 1:{hex64}"), ScrupleNetwork::Mainnet).is_err());
-        assert!(parse_and_validate_address(&format!("xsl0:{hex64}"), ScrupleNetwork::Mainnet).is_err());
-        assert!(parse_and_validate_address(&format!("xsl3:{hex64}"), ScrupleNetwork::Mainnet).is_err());
-        assert!(parse_and_validate_address(&format!("xsl1:{}", &hex64[..62]), ScrupleNetwork::Mainnet).is_err());
-        assert!(parse_and_validate_address(&format!("xsl2:{}", &hex64[..62]), ScrupleNetwork::Mainnet).is_err());
-        assert!(parse_and_validate_address(&format!("xsl1:{hex64}00"), ScrupleNetwork::Mainnet).is_err());
+        assert!(
+            parse_and_validate_address(&format!("xsl+1:{hex64}"), ScrupleNetwork::Mainnet).is_err()
+        );
+        assert!(
+            parse_and_validate_address(&format!("xsl01:{hex64}"), ScrupleNetwork::Mainnet).is_err()
+        );
+        assert!(
+            parse_and_validate_address(&format!("xsl02:{hex64}"), ScrupleNetwork::Mainnet).is_err()
+        );
+        assert!(
+            parse_and_validate_address(&format!("xsl 1:{hex64}"), ScrupleNetwork::Mainnet).is_err()
+        );
+        assert!(
+            parse_and_validate_address(&format!("xsl0:{hex64}"), ScrupleNetwork::Mainnet).is_err()
+        );
+        assert!(
+            parse_and_validate_address(&format!("xsl3:{hex64}"), ScrupleNetwork::Mainnet).is_err()
+        );
+        assert!(parse_and_validate_address(
+            &format!("xsl1:{}", &hex64[..62]),
+            ScrupleNetwork::Mainnet
+        )
+        .is_err());
+        assert!(parse_and_validate_address(
+            &format!("xsl2:{}", &hex64[..62]),
+            ScrupleNetwork::Mainnet
+        )
+        .is_err());
+        assert!(
+            parse_and_validate_address(&format!("xsl1:{hex64}00"), ScrupleNetwork::Mainnet)
+                .is_err()
+        );
         assert!(parse_and_validate_address("btc1:abcd", ScrupleNetwork::Mainnet).is_err());
-        assert!(parse_and_validate_address(&format!("XSL1:{hex64}"), ScrupleNetwork::Mainnet).is_err());
+        assert!(
+            parse_and_validate_address(&format!("XSL1:{hex64}"), ScrupleNetwork::Mainnet).is_err()
+        );
     }
 
     #[test]
     fn exact_upstream_scruple_v0_0_2_test_vectors() {
-        // Real v1 & v2 addresses generated directly by `/home/barry/Projects/scruple/target/release/scruple` (v0.0.2).
+        // Real v1 & v2 addresses generated directly by the upstream `scruple` binary (v0.0.2).
         let v1_hash_hex = "c6dd4b69b918b6ec6373aadbdfe185a47b75662038dcf17207950a4dbf32a1ae";
         let v1_hash: [u8; 32] = hex::decode(v1_hash_hex).unwrap().try_into().unwrap();
 

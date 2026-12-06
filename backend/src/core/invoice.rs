@@ -51,9 +51,7 @@ pub fn resolve_invoice_amount(
     if grains < DUST_FLOOR_GRAINS {
         return Err(AppError::bad_request(
             "AMOUNT_BELOW_DUST_FLOOR",
-            format!(
-                "Invoice amount must be at least {DUST_FLOOR_GRAINS} grains (0.00005 XSL)"
-            ),
+            format!("Invoice amount must be at least {DUST_FLOOR_GRAINS} grains (0.00005 XSL)"),
         ));
     }
     if grains > i64::MAX as u64 {

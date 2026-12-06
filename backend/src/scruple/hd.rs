@@ -167,7 +167,7 @@ mod tests {
     use crate::scruple::address::parse_and_validate_address;
 
     /// Standard BIP-39 24-word zero-entropy test vector verified directly against
-    /// `/home/barry/Projects/scruple/target/release/scruple` (`v0.0.2`).
+    /// the upstream `scruple` binary (`v0.0.2`).
     const TEST_MNEMONIC_24: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
 
     #[test]
@@ -182,7 +182,10 @@ mod tests {
         assert!(dbg.contains("[REDACTED]"));
 
         // Importing the same phrase (even with uppercase + extra whitespace) yields identical 64-byte seed.
-        let messy = format!("  {}  \n", generated.mnemonic.to_ascii_uppercase().replace(' ', "   "));
+        let messy = format!(
+            "  {}  \n",
+            generated.mnemonic.to_ascii_uppercase().replace(' ', "   ")
+        );
         let imported = import_mnemonic_wallet(&messy).expect("import normalized mnemonic");
         assert_eq!(*imported.mnemonic, *generated.mnemonic);
         assert_eq!(*imported.master_seed, *generated.master_seed);

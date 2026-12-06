@@ -15,9 +15,8 @@ pub fn build_session_cookie(token: &str, secure: bool) -> HeaderValue {
 
 pub fn build_clear_session_cookie(secure: bool) -> HeaderValue {
     let secure_attr = if secure { "; Secure" } else { "" };
-    let val = format!(
-        "{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure_attr}"
-    );
+    let val =
+        format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure_attr}");
     HeaderValue::from_str(&val).expect("valid clear cookie header value")
 }
 

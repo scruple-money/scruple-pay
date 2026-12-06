@@ -49,16 +49,16 @@ pub fn decrypt_secret(master_key: &[u8; 32], encoded: &str) -> Result<String> {
     let cipher =
         Aes256Gcm::new_from_slice(master_key).map_err(|_| anyhow!("invalid AES-256-GCM key"))?;
     let nonce = Nonce::from_slice(nonce_bytes);
-    let plaintext = cipher
-        .decrypt(nonce, ciphertext)
-        .map_err(|_| anyhow!("AES-256-GCM decryption failed (wrong master key or tampered data)"))?;
+    let plaintext = cipher.decrypt(nonce, ciphertext).map_err(|_| {
+        anyhow!("AES-256-GCM decryption failed (wrong master key or tampered data)")
+    })?;
     String::from_utf8(plaintext).context("decrypted secret is not valid UTF-8")
 }
 
 /// Hash a password with Argon2id (`m=19456 KiB, t=2, p=1`, random 16-byte salt).
 pub fn hash_password(password: &str) -> Result<String> {
-    let params = Params::new(19_456, 2, 1, None)
-        .map_err(|e| anyhow!("invalid Argon2id params: {e}"))?;
+    let params =
+        Params::new(19_456, 2, 1, None).map_err(|e| anyhow!("invalid Argon2id params: {e}"))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let salt = SaltString::generate(&mut rand::rngs::OsRng);
     let hash = argon2

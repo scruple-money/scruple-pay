@@ -393,8 +393,8 @@ async fn tool_create_webhook(
         .map_err(|e| AppError::bad_request("INVALID_WEBHOOK_EVENTS", e))?;
 
     let plaintext_secret = generate_webhook_secret();
-    let secret_encrypted = encrypt_secret(&state.config.master_key, &plaintext_secret)
-        .map_err(AppError::Internal)?;
+    let secret_encrypted =
+        encrypt_secret(&state.config.master_key, &plaintext_secret).map_err(AppError::Internal)?;
     let events_json =
         serde_json::to_string(&events).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
     let row = repo::create_webhook(

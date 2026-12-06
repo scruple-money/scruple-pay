@@ -63,7 +63,10 @@ impl AppConfig {
             .with_context(|| format!("failed to create data dir {}", data_dir.display()))?;
 
         let database_url = std::env::var("SCRUPLEPAY_DATABASE_URL").unwrap_or_else(|_| {
-            format!("sqlite://{}?mode=rwc", data_dir.join("scruplepay.db").display())
+            format!(
+                "sqlite://{}?mode=rwc",
+                data_dir.join("scruplepay.db").display()
+            )
         });
 
         let static_dir = PathBuf::from(

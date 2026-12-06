@@ -211,8 +211,8 @@ pub async fn create_webhook(
         .map_err(|msg| AppError::bad_request("INVALID_WEBHOOK_EVENTS", msg))?;
 
     let plaintext_secret = generate_webhook_secret();
-    let secret_encrypted = encrypt_secret(&state.config.master_key, &plaintext_secret)
-        .map_err(AppError::Internal)?;
+    let secret_encrypted =
+        encrypt_secret(&state.config.master_key, &plaintext_secret).map_err(AppError::Internal)?;
     let events_json =
         serde_json::to_string(&events).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
 
@@ -317,7 +317,10 @@ pub async fn delete_webhook(
 
     let deleted = repo::delete_webhook(&state.db, &store_id, &webhook_id).await?;
     if !deleted {
-        return Err(AppError::not_found("WEBHOOK_NOT_FOUND", "Webhook not found"));
+        return Err(AppError::not_found(
+            "WEBHOOK_NOT_FOUND",
+            "Webhook not found",
+        ));
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -339,8 +342,8 @@ pub async fn rotate_webhook_secret(
         .await?;
 
     let plaintext_secret = generate_webhook_secret();
-    let secret_encrypted = encrypt_secret(&state.config.master_key, &plaintext_secret)
-        .map_err(AppError::Internal)?;
+    let secret_encrypted =
+        encrypt_secret(&state.config.master_key, &plaintext_secret).map_err(AppError::Internal)?;
     let row =
         repo::rotate_webhook_secret(&state.db, &store_id, &webhook_id, &secret_encrypted).await?;
     let events: Vec<String> = serde_json::from_str(&row.events_json).unwrap_or_default();
@@ -377,7 +380,10 @@ pub async fn list_webhook_deliveries(
         .await?
         .is_none()
     {
-        return Err(AppError::not_found("WEBHOOK_NOT_FOUND", "Webhook not found"));
+        return Err(AppError::not_found(
+            "WEBHOOK_NOT_FOUND",
+            "Webhook not found",
+        ));
     }
 
     let rows = repo::list_deliveries_for_webhook(&state.db, &store_id, &webhook_id, 100).await?;

@@ -68,7 +68,8 @@ pub fn decrypt_master_seed(
     master_key: &[u8; 32],
     encrypted: &str,
 ) -> AppResult<Zeroizing<[u8; 64]>> {
-    let hex_seed = Zeroizing::new(decrypt_secret(master_key, encrypted).map_err(AppError::Internal)?);
+    let hex_seed =
+        Zeroizing::new(decrypt_secret(master_key, encrypted).map_err(AppError::Internal)?);
     let raw = Zeroizing::new(
         hex::decode(&*hex_seed)
             .map_err(|e| AppError::Internal(anyhow::anyhow!("corrupted master seed hex: {e}")))?,
@@ -133,16 +134,15 @@ pub fn resolve_spend_amount(
             ));
         }
         (Some(g), None) => g,
-        (None, Some(xsl)) => parse_xsl_to_grains(xsl)
-            .map_err(|msg| AppError::bad_request("INVALID_AMOUNT", msg))?,
+        (None, Some(xsl)) => {
+            parse_xsl_to_grains(xsl).map_err(|msg| AppError::bad_request("INVALID_AMOUNT", msg))?
+        }
     };
 
     if grains < DUST_FLOOR_GRAINS {
         return Err(AppError::bad_request(
             "AMOUNT_BELOW_DUST",
-            format!(
-                "Amount must be at least {DUST_FLOOR_GRAINS} grains (0.00005 XSL)"
-            ),
+            format!("Amount must be at least {DUST_FLOOR_GRAINS} grains (0.00005 XSL)"),
         ));
     }
     if grains > i64::MAX as u64 {
@@ -191,7 +191,11 @@ pub async fn create_hot_wallet(
     .map_err(|e| AppError::Internal(anyhow::anyhow!("hot wallet generation failed: {e}")))?;
 
     let master_seed_encrypted = encrypt_master_seed(master_key, &generated.master_seed)?;
-    let initial_addresses = vec![derived_to_new_row(&first_addr, Some("Initial".to_string()), None)];
+    let initial_addresses = vec![derived_to_new_row(
+        &first_addr,
+        Some("Initial".to_string()),
+        None,
+    )];
 
     repo::create_store_hot_wallet_atomic(
         db,
@@ -439,15 +443,17 @@ async fn derive_next_unused_hd_address(
     for _ in 0..MAX_SKIP_SEEN_STEPS {
         let seed_copy = master_seed.clone();
         let idx = candidate_idx;
-        let derived =
-            tokio::task::spawn_blocking(move || derive_address(&seed_copy, idx, network))
-                .await
-                .map_err(|e| {
-                    AppError::Internal(anyhow::anyhow!("HD address derivation task failed: {e}"))
-                })?;
+        let derived = tokio::task::spawn_blocking(move || derive_address(&seed_copy, idx, network))
+            .await
+            .map_err(|e| {
+                AppError::Internal(anyhow::anyhow!("HD address derivation task failed: {e}"))
+            })?;
 
         let hash_lower = derived.addr_hash_hex.to_ascii_lowercase();
-        let already_seen = match scruple.seen_addresses(std::slice::from_ref(&hash_lower)).await {
+        let already_seen = match scruple
+            .seen_addresses(std::slice::from_ref(&hash_lower))
+            .await
+        {
             Ok(seen) => seen.contains(&hash_lower),
             Err(err) => {
                 tracing::warn!(error = %err, "seen_addresses check skipped while deriving HD address");
@@ -637,7 +643,9 @@ async fn collect_watched_addr_hashes(
     Ok(hashes)
 }
 
-fn parse_locked_outpoints(broadcasts: &[crate::db::models::WalletBroadcastRow]) -> HashSet<Outpoint> {
+fn parse_locked_outpoints(
+    broadcasts: &[crate::db::models::WalletBroadcastRow],
+) -> HashSet<Outpoint> {
     let mut locked = HashSet::new();
     for b in broadcasts {
         if let Ok(ops) = serde_json::from_str::<Vec<Outpoint>>(&b.spent_outpoints_json) {
@@ -899,12 +907,15 @@ pub async fn get_wallet_transactions(
     let history = if hashes.is_empty() {
         Vec::new()
     } else {
-        scruple.address_history(&hashes, true).await.map_err(|err| {
-            AppError::service_unavailable(
-                "NODE_UNAVAILABLE",
-                format!("Failed to query transaction history from Scruple node ({err})"),
-            )
-        })?
+        scruple
+            .address_history(&hashes, true)
+            .await
+            .map_err(|err| {
+                AppError::service_unavailable(
+                    "NODE_UNAVAILABLE",
+                    format!("Failed to query transaction history from Scruple node ({err})"),
+                )
+            })?
     };
 
     let broadcasts = repo::list_wallet_broadcasts_for_store(db, store_id, 200).await?;
@@ -1014,7 +1025,8 @@ async fn load_spendable_hot_utxos(
             )
         })?;
 
-    let addrs: Vec<HotWalletAddressRow> = repo::list_hot_wallet_addresses(db, store_id, None).await?;
+    let addrs: Vec<HotWalletAddressRow> =
+        repo::list_hot_wallet_addresses(db, store_id, None).await?;
     let mut utxo_hd_indices: HashMap<String, u32> = HashMap::with_capacity(addrs.len());
     let mut hashes: Vec<String> = Vec::with_capacity(addrs.len());
     for a in addrs {
@@ -1106,9 +1118,8 @@ pub async fn estimate_wallet_fee(
                 "No mature spendable UTXOs available",
             ));
         }
-        let max_est =
-            estimate_spend_fee(&spendable, parsed_recipient.version, 0, fee_rate)
-                .map_err(map_tx_error)?;
+        let max_est = estimate_spend_fee(&spendable, parsed_recipient.version, 0, fee_rate)
+            .map_err(map_tx_error)?;
         if max_est.max_sendable_grains < DUST_FLOOR_GRAINS {
             return Err(AppError::bad_request(
                 "INSUFFICIENT_FUNDS",
@@ -1190,7 +1201,10 @@ pub async fn send_hot_wallet_funds(
     let explicit_amount = if params.send_max {
         None
     } else {
-        Some(resolve_spend_amount(params.amount_grains, params.amount_xsl)?)
+        Some(resolve_spend_amount(
+            params.amount_grains,
+            params.amount_xsl,
+        )?)
     };
 
     let clean_note = params
@@ -1219,9 +1233,8 @@ pub async fn send_hot_wallet_funds(
                 .map_err(map_tx_error)?;
         }
         None => {
-            let max_est =
-                estimate_spend_fee(&spendable, parsed_recipient.version, 0, fee_rate)
-                    .map_err(map_tx_error)?;
+            let max_est = estimate_spend_fee(&spendable, parsed_recipient.version, 0, fee_rate)
+                .map_err(map_tx_error)?;
             if max_est.max_sendable_grains < DUST_FLOOR_GRAINS {
                 return Err(AppError::bad_request(
                     "INSUFFICIENT_FUNDS",

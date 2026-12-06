@@ -154,7 +154,9 @@ impl WalletResponse {
             },
             addresses: addresses.into_iter().map(WalletAddressDto::from).collect(),
             hot_wallet_initialized: hot_wallet.is_some(),
-            hot_wallet_backed_up: hot_wallet.map(|w| w.mnemonic_backed_up != 0).unwrap_or(false),
+            hot_wallet_backed_up: hot_wallet
+                .map(|w| w.mnemonic_backed_up != 0)
+                .unwrap_or(false),
             hot_wallet_next_receive_index: hot_wallet.map(|w| w.next_receive_index.max(0) as u32),
             hot_wallet_next_change_index: hot_wallet.map(|w| w.next_change_index.max(0) as u32),
             hot_wallet_address_count,

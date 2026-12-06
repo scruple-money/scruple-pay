@@ -115,8 +115,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/admin/auth/logout", post(admin::logout))
         .route("/api/admin/auth/me", get(admin::auth_me))
         .route("/api/admin/account/2fa", get(admin::get_account_2fa))
-        .route("/api/admin/account/2fa/setup", post(admin::setup_account_2fa))
-        .route("/api/admin/account/2fa/enable", post(admin::enable_account_2fa))
+        .route(
+            "/api/admin/account/2fa/setup",
+            post(admin::setup_account_2fa),
+        )
+        .route(
+            "/api/admin/account/2fa/enable",
+            post(admin::enable_account_2fa),
+        )
         .route(
             "/api/admin/account/2fa/disable",
             post(admin::disable_account_2fa),

@@ -142,10 +142,7 @@ impl ScrupleGateway for MockScrupleGateway {
         addr_hashes: &[String],
         include_mempool: bool,
     ) -> AppResult<Vec<AddressHistoryItem>> {
-        let wanted: HashSet<String> = addr_hashes
-            .iter()
-            .map(|h| h.to_ascii_lowercase())
-            .collect();
+        let wanted: HashSet<String> = addr_hashes.iter().map(|h| h.to_ascii_lowercase()).collect();
         let g = self.inner.lock().unwrap();
         Ok(g.history
             .iter()
@@ -165,10 +162,7 @@ impl ScrupleGateway for MockScrupleGateway {
     }
 
     async fn utxos(&self, addr_hashes: &[String]) -> AppResult<Vec<NodeUtxo>> {
-        let wanted: HashSet<String> = addr_hashes
-            .iter()
-            .map(|h| h.to_ascii_lowercase())
-            .collect();
+        let wanted: HashSet<String> = addr_hashes.iter().map(|h| h.to_ascii_lowercase()).collect();
         let g = self.inner.lock().unwrap();
         Ok(g.utxos
             .iter()
@@ -214,7 +208,11 @@ impl TestHarness {
         let db_path = tmp.path().join("test.db");
         let static_dir = tmp.path().join("static");
         std::fs::create_dir_all(&static_dir).unwrap();
-        std::fs::write(static_dir.join("index.html"), "<html><body>SPA</body></html>").unwrap();
+        std::fs::write(
+            static_dir.join("index.html"),
+            "<html><body>SPA</body></html>",
+        )
+        .unwrap();
 
         let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
         let db = init_pool(&db_url).await.unwrap();
@@ -329,10 +327,7 @@ async fn test_bootstrap_auth_csrf_and_multi_user_isolation() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["needs_setup"], true);
-    assert_eq!(
-        headers.get("x-content-type-options").unwrap(),
-        "nosniff"
-    );
+    assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
     assert_eq!(headers.get("x-frame-options").unwrap(), "DENY");
     assert!(headers.get("content-security-policy").is_some());
 
@@ -625,7 +620,9 @@ async fn test_address_pool_static_address_and_api_key_scopes() {
                 .uri(format!("/api/v1/stores/{store_id}/invoices"))
                 .header(AUTHORIZATION, format!("Bearer {rw_token}"))
                 .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({ "amount_grains": 50_000_000 }).to_string()))
+                .body(Body::from(
+                    json!({ "amount_grains": 50_000_000 }).to_string(),
+                ))
                 .unwrap(),
         )
         .await;
@@ -709,7 +706,9 @@ async fn test_address_pool_static_address_and_api_key_scopes() {
                 .uri(format!("/api/v1/stores/{store_id}/invoices"))
                 .header(AUTHORIZATION, format!("Bearer {rw_token}"))
                 .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({ "amount_xsl": "2.50000001" }).to_string()))
+                .body(Body::from(
+                    json!({ "amount_xsl": "2.50000001" }).to_string(),
+                ))
                 .unwrap(),
         )
         .await;
@@ -829,7 +828,9 @@ async fn test_watcher_transitions_dsproof_blocking_and_expiry() {
                 .header(COOKIE, &cookie)
                 .header("x-csrf-token", &csrf)
                 .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({ "required_confirmations": 0 }).to_string()))
+                .body(Body::from(
+                    json!({ "required_confirmations": 0 }).to_string(),
+                ))
                 .unwrap(),
         )
         .await;
@@ -881,7 +882,10 @@ async fn test_watcher_transitions_dsproof_blocking_and_expiry() {
                 .unwrap(),
         )
         .await;
-    assert_eq!(chk2["status"], "processing", "0-conf dsproof MUST block settlement");
+    assert_eq!(
+        chk2["status"], "processing",
+        "0-conf dsproof MUST block settlement"
+    );
     assert_eq!(chk2["double_spend_detected"], true);
     assert_eq!(chk2["status_reason"], "double_spend_detected");
 
@@ -1086,9 +1090,16 @@ async fn test_webhooks_hmac_signing_delivery_and_ssrf_rejection() {
     let captured = received.lock().unwrap().clone();
     assert_eq!(captured.len(), 1);
     let (req_headers, raw_body) = &captured[0];
-    assert_eq!(req_headers.get("x-scruplepay-event").unwrap(), "webhook.test");
     assert_eq!(
-        req_headers.get("x-scruplepay-delivery").unwrap().to_str().unwrap(),
+        req_headers.get("x-scruplepay-event").unwrap(),
+        "webhook.test"
+    );
+    assert_eq!(
+        req_headers
+            .get("x-scruplepay-delivery")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         delivery_id
     );
     let ts: i64 = req_headers
@@ -1098,7 +1109,11 @@ async fn test_webhooks_hmac_signing_delivery_and_ssrf_rejection() {
         .unwrap()
         .parse()
         .unwrap();
-    let sig = req_headers.get("x-scruplepay-sig").unwrap().to_str().unwrap();
+    let sig = req_headers
+        .get("x-scruplepay-sig")
+        .unwrap()
+        .to_str()
+        .unwrap();
     assert!(verify_webhook_signature(&wh_secret, ts, raw_body, sig));
 
     // Redeliver succeeds
@@ -1470,7 +1485,12 @@ async fn test_healthz_openapi_and_spa_fallback() {
     let h = TestHarness::new(false).await;
 
     let (status, _, body) = h
-        .send(Request::builder().uri("/healthz").body(Body::empty()).unwrap())
+        .send(
+            Request::builder()
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["status"], "ok");
@@ -1545,12 +1565,18 @@ async fn test_security_audit_regressions_tolerance_reorg_and_concurrent_setup() 
     let (r1, r2) = tokio::join!(h.send(req1), h.send(req2));
     let statuses = [r1.0, r2.0];
     assert_eq!(
-        statuses.iter().filter(|&&s| s == StatusCode::CREATED).count(),
+        statuses
+            .iter()
+            .filter(|&&s| s == StatusCode::CREATED)
+            .count(),
         1,
         "exactly one concurrent setup call must succeed: {statuses:?}"
     );
     assert_eq!(
-        statuses.iter().filter(|&&s| s == StatusCode::FORBIDDEN).count(),
+        statuses
+            .iter()
+            .filter(|&&s| s == StatusCode::FORBIDDEN)
+            .count(),
         1,
         "second concurrent setup call must get 403: {statuses:?}"
     );
@@ -1580,7 +1606,9 @@ async fn test_security_audit_regressions_tolerance_reorg_and_concurrent_setup() 
                 .header(COOKIE, &cookie)
                 .header("x-csrf-token", &csrf)
                 .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({ "addresses": [&addr1, &addr2] }).to_string()))
+                .body(Body::from(
+                    json!({ "addresses": [&addr1, &addr2] }).to_string(),
+                ))
                 .unwrap(),
         )
         .await;
@@ -1790,7 +1818,11 @@ async fn test_totp_2fa_full_lifecycle_replay_protection_and_recovery_codes() {
     let secret_bytes = decode_totp_secret(&secret_b32).unwrap();
     let step_now = current_time_step();
     let code_now = compute_totp_code(&secret_bytes, step_now).unwrap();
-    let bad_code = if code_now == "000000" { "999999" } else { "000000" };
+    let bad_code = if code_now == "000000" {
+        "999999"
+    } else {
+        "000000"
+    };
 
     let (status, _, err) = h
         .send(
@@ -1978,7 +2010,11 @@ async fn test_totp_2fa_full_lifecycle_replay_protection_and_recovery_codes() {
                 .unwrap(),
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "recovery code login failed: {rc_body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "recovery code login failed: {rc_body}"
+    );
     assert!(extract_cookie_pair(&rc_headers).is_some());
     assert_eq!(rc_body["used_recovery_code"], true);
     assert_eq!(rc_body["remaining_recovery_codes"], 9);
@@ -2013,7 +2049,8 @@ async fn test_totp_2fa_full_lifecycle_replay_protection_and_recovery_codes() {
                     .header("x-forwarded-for", ip)
                     .header(CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        json!({ "challenge_token": challenge3, "code": recovery_codes[0] }).to_string(),
+                        json!({ "challenge_token": challenge3, "code": recovery_codes[0] })
+                            .to_string(),
                     ))
                     .unwrap(),
             )
@@ -2180,7 +2217,9 @@ async fn test_hot_wallet_lifecycle_hd_invoices_2fa_enforced_send_and_import() {
                 .header(COOKIE, &owner_cookie)
                 .header("x-csrf-token", &owner_csrf)
                 .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({ "wallet_mode": "hot_wallet" }).to_string()))
+                .body(Body::from(
+                    json!({ "wallet_mode": "hot_wallet" }).to_string(),
+                ))
                 .unwrap(),
         )
         .await;
@@ -2215,7 +2254,11 @@ async fn test_hot_wallet_lifecycle_hd_invoices_2fa_enforced_send_and_import() {
                 .unwrap(),
         )
         .await;
-    assert_eq!(status, StatusCode::CREATED, "hot create failed: {created_hw}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "hot create failed: {created_hw}"
+    );
     let mnemonic = created_hw["mnemonic"].as_str().unwrap().to_string();
     assert_eq!(mnemonic.split_whitespace().count(), 24);
     let first_addr = created_hw["first_address"].as_str().unwrap().to_string();
@@ -2229,7 +2272,9 @@ async fn test_hot_wallet_lifecycle_hd_invoices_2fa_enforced_send_and_import() {
         .send(
             Request::builder()
                 .method(Method::POST)
-                .uri(format!("/api/admin/stores/{store_id}/wallet/hot/confirm-backup"))
+                .uri(format!(
+                    "/api/admin/stores/{store_id}/wallet/hot/confirm-backup"
+                ))
                 .header(COOKIE, &owner_cookie)
                 .header("x-csrf-token", &owner_csrf)
                 .header(CONTENT_TYPE, "application/json")
@@ -2290,7 +2335,10 @@ async fn test_hot_wallet_lifecycle_hd_invoices_2fa_enforced_send_and_import() {
     assert_eq!(status, StatusCode::CREATED, "receive gen failed: {rec_gen}");
     assert_eq!(rec_gen["hd_index"], 4);
     assert_eq!(rec_gen["label"], "Treasury");
-    assert!(rec_gen["payment_uri"].as_str().unwrap().starts_with("scruple:dxsl1p"));
+    assert!(rec_gen["payment_uri"]
+        .as_str()
+        .unwrap()
+        .starts_with("scruple:dxsl1p"));
 
     // 5. Seed mock UTXOs (1 mature 5 XSL on index 0, 1 immature 1 XSL coinbase on index 2)
     h.gateway.set_utxos(vec![
@@ -2525,7 +2573,10 @@ async fn test_hot_wallet_lifecycle_hd_invoices_2fa_enforced_send_and_import() {
 
     let submitted = h.gateway.submitted_txs();
     assert_eq!(submitted.len(), 1);
-    assert!(submitted[0].1, "fast_fluff flag must propagate to submit_tx");
+    assert!(
+        submitted[0].1,
+        "fast_fluff flag must propagate to submit_tx"
+    );
 
     // Balance now locks the spent UTXO and reflects pending outgoing + pending change
     let (_, _, bal_after) = h
@@ -2612,7 +2663,10 @@ async fn test_hot_wallet_lifecycle_hd_invoices_2fa_enforced_send_and_import() {
                 .unwrap(),
         )
         .await;
-    assert_eq!(bal_confirmed_pre_tick["confirmed_spendable_grains"], change_ret);
+    assert_eq!(
+        bal_confirmed_pre_tick["confirmed_spendable_grains"],
+        change_ret
+    );
     assert_eq!(bal_confirmed_pre_tick["pending_outgoing_grains"], 0);
     assert_eq!(bal_confirmed_pre_tick["unconfirmed_incoming_grains"], 0);
     assert_eq!(bal_confirmed_pre_tick["total_grains"], change_ret);
@@ -2637,7 +2691,11 @@ async fn test_hot_wallet_lifecycle_hd_invoices_2fa_enforced_send_and_import() {
                 .unwrap(),
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "send_max estimate failed: {max_est}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "send_max estimate failed: {max_est}"
+    );
     assert_eq!(max_est["has_change"], false);
     assert_eq!(max_est["change_grains"], 0);
     assert_eq!(

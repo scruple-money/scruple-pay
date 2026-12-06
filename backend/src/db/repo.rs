@@ -285,9 +285,9 @@ pub async fn upsert_node_settings(
     .execute(pool)
     .await?;
 
-    get_node_settings(pool)
-        .await?
-        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("node_settings row missing after upsert")))
+    get_node_settings(pool).await?.ok_or_else(|| {
+        AppError::Internal(anyhow::anyhow!("node_settings row missing after upsert"))
+    })
 }
 
 // ============================================================================
@@ -820,10 +820,7 @@ pub async fn create_invoice_atomic(
         .await?
         .ok_or_else(|| AppError::not_found("STORE_NOT_FOUND", "Store not found"))?;
 
-    let wallet_mode: WalletMode = store
-        .wallet_mode
-        .parse()
-        .unwrap_or(WalletMode::AddressPool);
+    let wallet_mode: WalletMode = store.wallet_mode.parse().unwrap_or(WalletMode::AddressPool);
 
     let (payment_address, payment_addr_hash, payment_addr_version) = match wallet_mode {
         WalletMode::AddressPool => {
@@ -934,7 +931,10 @@ pub async fn create_invoice_atomic(
     Ok(row)
 }
 
-pub async fn get_invoice_by_id(pool: &SqlitePool, invoice_id: &str) -> AppResult<Option<InvoiceRow>> {
+pub async fn get_invoice_by_id(
+    pool: &SqlitePool,
+    invoice_id: &str,
+) -> AppResult<Option<InvoiceRow>> {
     let row = sqlx::query_as::<_, InvoiceRow>("SELECT * FROM invoices WHERE id = ?")
         .bind(invoice_id)
         .fetch_optional(pool)
@@ -964,7 +964,8 @@ pub async fn list_invoices_for_store(
     limit: i64,
     offset: i64,
 ) -> AppResult<(Vec<InvoiceRow>, i64)> {
-    let mut count_qb = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM invoices WHERE store_id = ");
+    let mut count_qb =
+        QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM invoices WHERE store_id = ");
     count_qb.push_bind(store_id);
     if let Some(st) = status {
         count_qb.push(" AND status = ");
@@ -1269,11 +1270,7 @@ pub async fn touch_api_key_last_used(pool: &SqlitePool, key_id: &str) -> AppResu
     Ok(())
 }
 
-pub async fn revoke_api_key(
-    pool: &SqlitePool,
-    store_id: &str,
-    key_id: &str,
-) -> AppResult<bool> {
+pub async fn revoke_api_key(pool: &SqlitePool, store_id: &str, key_id: &str) -> AppResult<bool> {
     let now = now_rfc3339();
     let res = sqlx::query(
         "UPDATE api_keys SET revoked_at = ? WHERE id = ? AND store_id = ? AND revoked_at IS NULL",
@@ -1410,7 +1407,10 @@ pub async fn rotate_webhook_secret(
     .await?;
 
     if res.rows_affected() == 0 {
-        return Err(AppError::not_found("WEBHOOK_NOT_FOUND", "Webhook not found"));
+        return Err(AppError::not_found(
+            "WEBHOOK_NOT_FOUND",
+            "Webhook not found",
+        ));
     }
 
     get_webhook_for_store(pool, store_id, webhook_id)
@@ -1461,12 +1461,11 @@ pub async fn create_webhook_delivery(
     .execute(pool)
     .await?;
 
-    let row = sqlx::query_as::<_, WebhookDeliveryRow>(
-        "SELECT * FROM webhook_deliveries WHERE id = ?",
-    )
-    .bind(delivery_id)
-    .fetch_one(pool)
-    .await?;
+    let row =
+        sqlx::query_as::<_, WebhookDeliveryRow>("SELECT * FROM webhook_deliveries WHERE id = ?")
+            .bind(delivery_id)
+            .fetch_one(pool)
+            .await?;
     Ok(row)
 }
 
@@ -1552,12 +1551,11 @@ pub async fn update_webhook_delivery_result(
     .execute(pool)
     .await?;
 
-    let row = sqlx::query_as::<_, WebhookDeliveryRow>(
-        "SELECT * FROM webhook_deliveries WHERE id = ?",
-    )
-    .bind(delivery_id)
-    .fetch_one(pool)
-    .await?;
+    let row =
+        sqlx::query_as::<_, WebhookDeliveryRow>("SELECT * FROM webhook_deliveries WHERE id = ?")
+            .bind(delivery_id)
+            .fetch_one(pool)
+            .await?;
     Ok(row)
 }
 
@@ -1853,12 +1851,11 @@ pub async fn get_auth_challenge(
     pool: &SqlitePool,
     token_hash: &str,
 ) -> AppResult<Option<AuthChallengeRow>> {
-    let row = sqlx::query_as::<_, AuthChallengeRow>(
-        "SELECT * FROM auth_challenges WHERE token_hash = ?",
-    )
-    .bind(token_hash)
-    .fetch_optional(pool)
-    .await?;
+    let row =
+        sqlx::query_as::<_, AuthChallengeRow>("SELECT * FROM auth_challenges WHERE token_hash = ?")
+            .bind(token_hash)
+            .fetch_optional(pool)
+            .await?;
     Ok(row)
 }
 
@@ -1884,10 +1881,7 @@ pub async fn reserve_auth_challenge_attempt_atomic(
     Ok(res.rows_affected() == 1)
 }
 
-pub async fn consume_auth_challenge_atomic(
-    pool: &SqlitePool,
-    token_hash: &str,
-) -> AppResult<bool> {
+pub async fn consume_auth_challenge_atomic(pool: &SqlitePool, token_hash: &str) -> AppResult<bool> {
     let now = now_rfc3339();
     let res = sqlx::query(
         "UPDATE auth_challenges
@@ -2040,14 +2034,12 @@ pub async fn confirm_hot_wallet_backup(
         ));
     }
 
-    get_store_hot_wallet(pool, store_id)
-        .await?
-        .ok_or_else(|| {
-            AppError::bad_request(
-                "HOT_WALLET_NOT_INITIALIZED",
-                "Store does not have an initialized hot wallet",
-            )
-        })
+    get_store_hot_wallet(pool, store_id).await?.ok_or_else(|| {
+        AppError::bad_request(
+            "HOT_WALLET_NOT_INITIALIZED",
+            "Store does not have an initialized hot wallet",
+        )
+    })
 }
 
 pub async fn count_hot_wallet_addresses(pool: &SqlitePool, store_id: &str) -> AppResult<i64> {
@@ -2355,12 +2347,11 @@ pub async fn insert_wallet_broadcast(
     .execute(pool)
     .await?;
 
-    let row = sqlx::query_as::<_, WalletBroadcastRow>(
-        "SELECT * FROM wallet_broadcasts WHERE id = ?",
-    )
-    .bind(&id)
-    .fetch_one(pool)
-    .await?;
+    let row =
+        sqlx::query_as::<_, WalletBroadcastRow>("SELECT * FROM wallet_broadcasts WHERE id = ?")
+            .bind(&id)
+            .fetch_one(pool)
+            .await?;
     Ok(row)
 }
 

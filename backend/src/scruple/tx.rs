@@ -306,7 +306,11 @@ fn plan_for_selected(
             for _ in 0..4 {
                 let bytes = exact_v1_tx_bytes(
                     &inputs,
-                    &[TxOutput::new(recipient_version, recipient_addr_hash, send_est)],
+                    &[TxOutput::new(
+                        recipient_version,
+                        recipient_addr_hash,
+                        send_est,
+                    )],
                     signer_count,
                 );
                 if bytes > MAX_TX_SIZE_BYTES {
@@ -804,11 +808,9 @@ pub fn estimate_spend_fee(
     let parsed = parse_spendable_v1_utxos(spendable_utxos, None)?;
     let (economical, uneconomical_count) = filter_economical_utxos(parsed, eff_rate);
 
-    let max_plan = select_max_fitting_plan(&economical, recipient_version, [0u8; 32], eff_rate, None);
-    let max_sendable_grains = max_plan
-        .as_ref()
-        .map(|p| p.amount_sent_grains)
-        .unwrap_or(0);
+    let max_plan =
+        select_max_fitting_plan(&economical, recipient_version, [0u8; 32], eff_rate, None);
+    let max_sendable_grains = max_plan.as_ref().map(|p| p.amount_sent_grains).unwrap_or(0);
 
     if amount_grains == 0 {
         return match max_plan {
@@ -891,7 +893,9 @@ pub fn build_and_sign_spend(
     let hd_index_map = parse_hd_index_map(&req.utxo_hd_indices)?;
     let parsed = parse_spendable_v1_utxos(&req.spendable_utxos, Some(&hd_index_map))?;
     if parsed.is_empty() {
-        return Err("insufficient mature spendable funds: no spendable mature UTXOs available".into());
+        return Err(
+            "insufficient mature spendable funds: no spendable mature UTXOs available".into(),
+        );
     }
 
     let (economical, uneconomical_count) = filter_economical_utxos(parsed, eff_rate);
@@ -938,7 +942,9 @@ pub fn build_and_sign_send_max(
     let hd_index_map = parse_hd_index_map(&req.utxo_hd_indices)?;
     let parsed = parse_spendable_v1_utxos(&req.spendable_utxos, Some(&hd_index_map))?;
     if parsed.is_empty() {
-        return Err("insufficient mature spendable funds: no spendable mature UTXOs available".into());
+        return Err(
+            "insufficient mature spendable funds: no spendable mature UTXOs available".into(),
+        );
     }
 
     let (economical, uneconomical_count) = filter_economical_utxos(parsed, eff_rate);
@@ -1095,7 +1101,10 @@ mod tests {
         let recv0 = derive_address(&wallet.master_seed, 0, ScrupleNetwork::Devnet);
         let recv2 = derive_address(&wallet.master_seed, 2, ScrupleNetwork::Devnet);
         let chg1 = derive_address(&wallet.master_seed, 1, ScrupleNetwork::Devnet);
-        let chg1_hash: [u8; 32] = hex::decode(&chg1.addr_hash_hex).unwrap().try_into().unwrap();
+        let chg1_hash: [u8; 32] = hex::decode(&chg1.addr_hash_hex)
+            .unwrap()
+            .try_into()
+            .unwrap();
         let recipient_hash = [0x99u8; 32];
 
         // Supply UTXOs intentionally out of order, with:
@@ -1119,7 +1128,10 @@ mod tests {
         assert!(est.has_change);
         assert_eq!(est.fee_rate_grains_per_byte, 2);
         assert_eq!(est.fee_grains, (est.tx_bytes as u64) * 2);
-        assert_eq!(100_000_000 + est.fee_grains + est.change_grains, 120_000_000);
+        assert_eq!(
+            100_000_000 + est.fee_grains + est.change_grains,
+            120_000_000
+        );
         assert!(est.max_sendable_grains > 119_000_000 && est.max_sendable_grains < 120_000_000);
 
         let req = TxBuildRequest {
@@ -1137,7 +1149,10 @@ mod tests {
         assert_eq!(built.fee_grains, est.fee_grains);
         assert_eq!(built.change_grains, est.change_grains);
         assert!(built.used_change_output);
-        assert_eq!(built.spent_outpoints, vec![u2.outpoint, u3.outpoint, u1.outpoint]);
+        assert_eq!(
+            built.spent_outpoints,
+            vec![u2.outpoint, u3.outpoint, u1.outpoint]
+        );
 
         // Decode raw bytes and verify EVERY consensus invariant.
         let raw = hex::decode(&built.tx_hex).unwrap();
@@ -1199,7 +1214,10 @@ mod tests {
         let wallet = import_mnemonic_wallet(TEST_MNEMONIC_24).unwrap();
         let recv0 = derive_address(&wallet.master_seed, 0, ScrupleNetwork::Mainnet);
         let chg1 = derive_address(&wallet.master_seed, 1, ScrupleNetwork::Mainnet);
-        let chg1_hash: [u8; 32] = hex::decode(&chg1.addr_hash_hex).unwrap().try_into().unwrap();
+        let chg1_hash: [u8; 32] = hex::decode(&chg1.addr_hash_hex)
+            .unwrap()
+            .try_into()
+            .unwrap();
         let recipient_hash = [0x55u8; 32];
 
         let u = make_utxo(2, 0, 0, 0xaa, &recv0.addr_hash_hex, 100_000, true);
@@ -1211,7 +1229,8 @@ mod tests {
         assert!(dust_err.is_err());
 
         // Sub-dust change (< 5_000) must be absorbed into fee (1 output, used_change_output = false)
-        let est_subdust = estimate_spend_fee(std::slice::from_ref(&u), ADDR_VERSION_V1, 97_000, 1).unwrap();
+        let est_subdust =
+            estimate_spend_fee(std::slice::from_ref(&u), ADDR_VERSION_V1, 97_000, 1).unwrap();
         assert!(!est_subdust.has_change);
         assert_eq!(est_subdust.change_grains, 0);
         assert_eq!(est_subdust.fee_grains, 3_000);
@@ -1276,7 +1295,10 @@ mod tests {
         let immature = make_utxo(10, 0, 0, 0x01, &recv0.addr_hash_hex, GRAINS_PER_XSL, false);
 
         // Only immature UTXO -> insufficient
-        assert!(estimate_spend_fee(std::slice::from_ref(&immature), ADDR_VERSION_V1, 10_000, 1).is_err());
+        assert!(
+            estimate_spend_fee(std::slice::from_ref(&immature), ADDR_VERSION_V1, 10_000, 1)
+                .is_err()
+        );
 
         // Wrong HD index mapped to addr_hash must fail safely before signing
         let mature = make_utxo(1, 0, 0, 0x02, &recv0.addr_hash_hex, GRAINS_PER_XSL, true);

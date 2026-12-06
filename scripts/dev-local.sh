@@ -9,7 +9,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 
-SCRUPLE_BIN="${SCRUPLE_BIN:-/home/barry/Projects/scruple/target/release/scruple}"
+SCRUPLE_BIN="${SCRUPLE_BIN:-${REPO_ROOT}/../scruple/target/release/scruple}"
 if [[ ! -x "$SCRUPLE_BIN" ]]; then
     if command -v scruple >/dev/null 2>&1; then
         SCRUPLE_BIN="$(command -v scruple)"

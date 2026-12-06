@@ -92,8 +92,8 @@ pub fn compute_totp_code(secret_bytes: &[u8], step: i64) -> Result<String, Strin
         return Err("TOTP time step cannot be negative".to_string());
     }
     let counter = (step as u64).to_be_bytes();
-    let mut mac =
-        HmacSha1::new_from_slice(secret_bytes).map_err(|e| format!("invalid HMAC-SHA1 key: {e}"))?;
+    let mut mac = HmacSha1::new_from_slice(secret_bytes)
+        .map_err(|e| format!("invalid HMAC-SHA1 key: {e}"))?;
     mac.update(&counter);
     let digest = mac.finalize().into_bytes();
 
@@ -104,7 +104,11 @@ pub fn compute_totp_code(secret_bytes: &[u8], step: i64) -> Result<String, Strin
         | u32::from(digest[offset + 3]);
 
     let modulo = 10u32.pow(TOTP_DIGITS);
-    Ok(format!("{:0width$}", bin_code % modulo, width = TOTP_DIGITS as usize))
+    Ok(format!(
+        "{:0width$}",
+        bin_code % modulo,
+        width = TOTP_DIGITS as usize
+    ))
 }
 
 /// Compute the current 30-second TOTP time step from UTC Unix time.

@@ -523,7 +523,7 @@ This addendum freezes the cryptographic, database, RPC, REST API, and worker-own
 
 ### 11.1 Verified Upstream Scruple Protocol & Native Build Dependencies
 
-Verified directly against `/home/barry/Projects/scruple` (`v0.0.2`):
+Verified directly against upstream `scruple` (`v0.0.2`):
 
 - **Crate & Native Build Deps**:
   - `sqisign-rs = "0.6"` (`0.6.1`) is **100% pure Rust** (`no_std`, `build = false`, zero C/CMake/GMP dependencies).
@@ -651,7 +651,7 @@ All endpoints live under `/api/admin/stores/{store_id}/wallet...` and require `A
 
 #### Shared Contract Stability Rules (Phase B)
 - `backend/Cargo.toml`, `Cargo.lock`, `backend/migrations/0002_hot_wallet_and_2fa.sql`, `backend/src/types.rs`, `backend/src/traits.rs`, and the public signatures in `backend/src/scruple/{hd,tx}.rs` are **frozen** in Phase A.
-- `scruple-tx` implements the bodies of `scruple::hd::*`, `scruple::tx::*`, and `RpcScrupleGateway::{utxos, mempool_fee_rate, submit_tx}` plus unit tests and an ignored/runnable live devnet end-to-end spend test against `/home/barry/Projects/scruple/target/release/scruple`.
+- `scruple-tx` implements the bodies of `scruple::hd::*`, `scruple::tx::*`, and `RpcScrupleGateway::{utxos, mempool_fee_rate, submit_tx}` plus unit tests and an ignored/runnable live devnet end-to-end spend test against a local `scruple` (`v0.0.2`) binary (`SCRUPLE_BIN`).
 - `core-wallet-2fa` builds TOTP 2FA, login challenges, recovery codes, hot-wallet lifecycle, balance/receive/transactions/fee-estimate/2FA-enforced send, hot-wallet invoice allocation, watcher broadcast reconciliation, and full integration tests using the frozen `scruple::{hd,tx}` and `ScrupleGateway` contracts.
 - `ui-wallet-2fa` builds the 2FA login challenge step, Account Security (2FA setup QR/URI, confirm, recovery codes modal, disable/regenerate), and full Wallet Send / Receive / Balance / Tx History + Hot Wallet Create (with 24-word backup confirmation) & Import UI strictly against Sections 11.3–11.4.
 

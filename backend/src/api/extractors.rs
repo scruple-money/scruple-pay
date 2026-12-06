@@ -175,7 +175,10 @@ pub async fn require_store_access(
     let membership = repo::get_store_member(db, store_id, &session.user.id)
         .await?
         .ok_or_else(|| {
-            AppError::forbidden("STORE_ACCESS_DENIED", "You do not have access to this store")
+            AppError::forbidden(
+                "STORE_ACCESS_DENIED",
+                "You do not have access to this store",
+            )
         })?;
 
     let actual = StoreRole::parse(&membership.role).unwrap_or(StoreRole::Viewer);

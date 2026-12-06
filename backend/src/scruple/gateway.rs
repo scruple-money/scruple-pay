@@ -547,9 +547,7 @@ impl ScrupleGateway for RpcScrupleGateway {
         if trimmed.len() > MAX_TX_SIZE_BYTES * 2 {
             return Err(AppError::bad_request(
                 "INVALID_TX_HEX",
-                format!(
-                    "transaction hex exceeds MAX_TX_SIZE_BYTES ({MAX_TX_SIZE_BYTES} bytes)"
-                ),
+                format!("transaction hex exceeds MAX_TX_SIZE_BYTES ({MAX_TX_SIZE_BYTES} bytes)"),
             ));
         }
 
@@ -583,8 +581,7 @@ mod tests {
 
     use crate::types::NodeMode;
 
-    type MockHandler =
-        Arc<dyn Fn(String, serde_json::Value) -> serde_json::Value + Send + Sync>;
+    type MockHandler = Arc<dyn Fn(String, serde_json::Value) -> serde_json::Value + Send + Sync>;
 
     async fn spawn_mock_scruple_rpc(
         expected_cookie: &'static str,
@@ -839,7 +836,10 @@ mod tests {
                     let offset = params["offset"].as_u64().unwrap() as usize;
                     assert!(hashes.len() <= MAX_ADDR_HASH_FILTER);
                     assert_eq!(params["include_mempool"], true);
-                    seen_chunks_clone.lock().unwrap().push((hashes.len(), offset));
+                    seen_chunks_clone
+                        .lock()
+                        .unwrap()
+                        .push((hashes.len(), offset));
 
                     let first_hash = hashes[0].as_str().unwrap();
                     if hashes.len() == 1_000 && offset == 0 {
@@ -988,15 +988,21 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires local /home/barry/Projects/scruple/target/release/scruple binary"]
+    #[ignore = "requires local scruple binary (set SCRUPLE_BIN or build ../scruple)"]
     async fn live_devnet_node_smoke_test_including_cookie_rotation() {
         use crate::scruple::address::format_bech32m_address;
         use crate::types::ADDR_VERSION_V1;
-        use std::path::Path;
+        use std::path::{Path, PathBuf};
         use std::process::{Command, Stdio};
 
-        let bin = Path::new("/home/barry/Projects/scruple/target/release/scruple");
-        assert!(bin.exists(), "scruple binary not found at {}", bin.display());
+        let bin = std::env::var("SCRUPLE_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("../scruple/target/release/scruple"));
+        assert!(
+            bin.exists(),
+            "scruple binary not found at {}",
+            bin.display()
+        );
 
         let data_dir = tempfile::tempdir().unwrap();
         let cookie_path = data_dir.path().join(".cookie");
@@ -1010,7 +1016,7 @@ mod tests {
         let rpc_url = format!("http://{rpc_bind}");
 
         let spawn_node = |dir: &Path, rpc: &str| -> ChildGuard {
-            let child = Command::new(bin)
+            let child = Command::new(&bin)
                 .args([
                     "node",
                     "--network",
@@ -1063,7 +1069,8 @@ mod tests {
         // Generate a devnet Bech32m address with our encoder and verify seen_addresses is empty
         let target_hash = [0x42u8; 32];
         let target_hash_hex = hex::encode(target_hash);
-        let target_addr = format_bech32m_address(ScrupleNetwork::Devnet, ADDR_VERSION_V1, &target_hash);
+        let target_addr =
+            format_bech32m_address(ScrupleNetwork::Devnet, ADDR_VERSION_V1, &target_hash);
         assert!(gw
             .seen_addresses(std::slice::from_ref(&target_hash_hex))
             .await
@@ -1309,16 +1316,22 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires local /home/barry/Projects/scruple/target/release/scruple binary"]
+    #[ignore = "requires local scruple binary (set SCRUPLE_BIN or build ../scruple)"]
     async fn live_devnet_hot_wallet_end_to_end_spend() {
         use crate::scruple::hd::{derive_address, generate_mnemonic_wallet};
         use crate::scruple::tx::{build_and_sign_spend, estimate_spend_fee, TxBuildRequest};
         use crate::types::ADDR_VERSION_V1;
-        use std::path::Path;
+        use std::path::PathBuf;
         use std::process::{Command, Stdio};
 
-        let bin = Path::new("/home/barry/Projects/scruple/target/release/scruple");
-        assert!(bin.exists(), "scruple binary not found at {}", bin.display());
+        let bin = std::env::var("SCRUPLE_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("../scruple/target/release/scruple"));
+        assert!(
+            bin.exists(),
+            "scruple binary not found at {}",
+            bin.display()
+        );
 
         let data_dir = tempfile::tempdir().unwrap();
         let cookie_path = data_dir.path().join(".cookie");
@@ -1426,7 +1439,10 @@ mod tests {
         .expect("estimate spend fee");
         assert_eq!(est.input_count, 2);
         assert!(est.has_change);
-        assert_eq!(send_amount + est.fee_grains + est.change_grains, 2 * GRAINS_PER_XSL);
+        assert_eq!(
+            send_amount + est.fee_grains + est.change_grains,
+            2 * GRAINS_PER_XSL
+        );
 
         let recip_hash: [u8; 32] = hex::decode(&recipient.addr_hash_hex)
             .unwrap()

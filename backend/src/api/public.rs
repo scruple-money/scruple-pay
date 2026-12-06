@@ -45,7 +45,9 @@ async fn load_checkout_snapshot(state: &AppState, invoice_id: &str) -> AppResult
         .ok_or_else(|| AppError::not_found("STORE_NOT_FOUND", "Store not found"))?;
     let payments = repo::list_invoice_payments(&state.db, &invoice.id).await?;
     let network = state.scruple.current_network().await;
-    Ok(build_checkout_response(&invoice, &store, &payments, network))
+    Ok(build_checkout_response(
+        &invoice, &store, &payments, network,
+    ))
 }
 
 pub async fn get_checkout(

@@ -418,10 +418,9 @@ pub async fn login_2fa(
     }
 
     let used_recovery_code = if let Some(digits) = normalize_totp_code(code_trimmed) {
-        let enc_secret = user
-            .totp_secret_enc
-            .as_deref()
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("totp_enabled user missing secret")))?;
+        let enc_secret = user.totp_secret_enc.as_deref().ok_or_else(|| {
+            AppError::Internal(anyhow::anyhow!("totp_enabled user missing secret"))
+        })?;
         let secret = Zeroizing::new(
             decrypt_secret(&state.config.master_key, enc_secret).map_err(AppError::Internal)?,
         );
@@ -716,10 +715,9 @@ pub async fn disable_account_2fa(
     }
 
     let valid = if let Some(digits) = normalize_totp_code(code_trimmed) {
-        let enc_secret = user
-            .totp_secret_enc
-            .as_deref()
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("totp_enabled user missing secret")))?;
+        let enc_secret = user.totp_secret_enc.as_deref().ok_or_else(|| {
+            AppError::Internal(anyhow::anyhow!("totp_enabled user missing secret"))
+        })?;
         let secret = Zeroizing::new(
             decrypt_secret(&state.config.master_key, enc_secret).map_err(AppError::Internal)?,
         );
@@ -793,9 +791,8 @@ pub async fn regenerate_recovery_codes(
     let secret = Zeroizing::new(
         decrypt_secret(&state.config.master_key, enc_secret).map_err(AppError::Internal)?,
     );
-    let matched_step = verify_totp_now(&secret, &digits).ok_or_else(|| {
-        AppError::unauthorized("TOTP_INVALID", "Invalid authenticator code")
-    })?;
+    let matched_step = verify_totp_now(&secret, &digits)
+        .ok_or_else(|| AppError::unauthorized("TOTP_INVALID", "Invalid authenticator code"))?;
 
     let claimed = repo::claim_totp_step_atomic(&state.db, &user.id, matched_step).await?;
     if !claimed {
@@ -1750,9 +1747,8 @@ pub async fn send_wallet_funds(
     let secret = Zeroizing::new(
         decrypt_secret(&state.config.master_key, enc_secret).map_err(AppError::Internal)?,
     );
-    let matched_step = verify_totp_now(&secret, &digits).ok_or_else(|| {
-        AppError::unauthorized("TOTP_INVALID", "Invalid authenticator code")
-    })?;
+    let matched_step = verify_totp_now(&secret, &digits)
+        .ok_or_else(|| AppError::unauthorized("TOTP_INVALID", "Invalid authenticator code"))?;
     if user
         .totp_last_used_step
         .is_some_and(|last| matched_step <= last)
@@ -1949,8 +1945,8 @@ pub async fn create_api_key(
             "API key label must be between 1 and 120 characters",
         ));
     }
-    let scopes = validate_scopes(&req.scopes)
-        .map_err(|msg| AppError::bad_request("INVALID_SCOPES", msg))?;
+    let scopes =
+        validate_scopes(&req.scopes).map_err(|msg| AppError::bad_request("INVALID_SCOPES", msg))?;
     let scopes_json =
         serde_json::to_string(&scopes).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
 
@@ -2054,8 +2050,8 @@ pub async fn update_node_settings(
         .network
         .parse()
         .map_err(|e| AppError::bad_request("INVALID_NETWORK", e))?;
-    let rpc_url = validate_http_url(&req.rpc_url)
-        .map_err(|e| AppError::bad_request("INVALID_RPC_URL", e))?;
+    let rpc_url =
+        validate_http_url(&req.rpc_url).map_err(|e| AppError::bad_request("INVALID_RPC_URL", e))?;
 
     let cookie_path = req
         .cookie_path
@@ -2075,18 +2071,18 @@ pub async fn update_node_settings(
         (Some(tok.to_string()), Some(enc))
     } else if let Some(ref prev) = existing {
         let plain = match prev.rpc_token_encrypted.as_deref() {
-            Some(enc) => Some(
-                decrypt_secret(&state.config.master_key, enc).map_err(AppError::Internal)?,
-            ),
+            Some(enc) => {
+                Some(decrypt_secret(&state.config.master_key, enc).map_err(AppError::Internal)?)
+            }
             None => None,
         };
         (plain, prev.rpc_token_encrypted.clone())
     } else {
         let plain = state.config.default_node.rpc_token.clone();
         let enc = match plain.as_deref() {
-            Some(tok) => Some(
-                encrypt_secret(&state.config.master_key, tok).map_err(AppError::Internal)?,
-            ),
+            Some(tok) => {
+                Some(encrypt_secret(&state.config.master_key, tok).map_err(AppError::Internal)?)
+            }
             None => None,
         };
         (plain, enc)

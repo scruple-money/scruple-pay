@@ -137,10 +137,7 @@ impl fmt::Debug for NodeConnectionConfig {
             .field("mode", &self.mode)
             .field("rpc_url", &self.rpc_url)
             .field("cookie_path", &self.cookie_path)
-            .field(
-                "rpc_token",
-                &self.rpc_token.as_ref().map(|_| "[REDACTED]"),
-            )
+            .field("rpc_token", &self.rpc_token.as_ref().map(|_| "[REDACTED]"))
             .field("network", &self.network)
             .finish()
     }

@@ -341,7 +341,10 @@ impl ScrupleRpcClient {
             });
             return Err(AppError::service_unavailable(
                 "NODE_RPC_HTTP_ERROR",
-                format!("Scruple node RPC '{method}' failed with HTTP {}: {detail}", status.as_u16()),
+                format!(
+                    "Scruple node RPC '{method}' failed with HTTP {}: {detail}",
+                    status.as_u16()
+                ),
             ));
         }
 
@@ -376,7 +379,10 @@ async fn read_cookie_file(path: &Path) -> AppResult<String> {
     let raw = tokio::fs::read_to_string(path).await.map_err(|e| {
         AppError::service_unavailable(
             "NODE_COOKIE_UNAVAILABLE",
-            format!("failed to read Scruple RPC cookie file '{}': {e}", path.display()),
+            format!(
+                "failed to read Scruple RPC cookie file '{}': {e}",
+                path.display()
+            ),
         )
     })?;
     let trimmed = raw.trim();
@@ -422,9 +428,7 @@ mod tests {
         body: Vec<u8>,
     }
 
-    async fn read_raw_http_request(
-        stream: &mut tokio::net::TcpStream,
-    ) -> CapturedHttpRequest {
+    async fn read_raw_http_request(stream: &mut tokio::net::TcpStream) -> CapturedHttpRequest {
         let mut reader = BufReader::new(stream);
         let mut request_line = String::new();
         reader.read_line(&mut request_line).await.unwrap();
@@ -496,7 +500,10 @@ mod tests {
 
         // Debug representation must never leak static token.
         let dbg = format!("{client:?}");
-        assert!(!dbg.contains(secret_token), "Debug output leaked secret token: {dbg}");
+        assert!(
+            !dbg.contains(secret_token),
+            "Debug output leaked secret token: {dbg}"
+        );
         assert!(dbg.contains("REDACTED"));
 
         let res: serde_json::Value = client
@@ -514,10 +521,17 @@ mod tests {
             .iter()
             .filter(|(k, _)| k == "content-length")
             .collect();
-        assert_eq!(cl_headers.len(), 1, "expected exactly 1 content-length header");
+        assert_eq!(
+            cl_headers.len(),
+            1,
+            "expected exactly 1 content-length header"
+        );
         assert_eq!(cl_headers[0].1, captured.body.len().to_string());
         assert!(
-            !captured.headers.iter().any(|(k, _)| k == "transfer-encoding"),
+            !captured
+                .headers
+                .iter()
+                .any(|(k, _)| k == "transfer-encoding"),
             "Transfer-Encoding must never be sent to scruple node"
         );
 
@@ -624,7 +638,11 @@ mod tests {
     async fn handles_ok_false_on_http_200_and_persistent_401() {
         let dir = tempfile::tempdir().unwrap();
         let cookie_path = dir.path().join(".cookie");
-        std::fs::write(&cookie_path, "1111111111111111111111111111111111111111111111111111111111111111").unwrap();
+        std::fs::write(
+            &cookie_path,
+            "1111111111111111111111111111111111111111111111111111111111111111",
+        )
+        .unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -697,11 +715,15 @@ mod tests {
             "http://127.0.0.1:18332/"
         );
         assert_eq!(
-            normalize_rpc_url("http://scruple-node:18332").unwrap().as_str(),
+            normalize_rpc_url("http://scruple-node:18332")
+                .unwrap()
+                .as_str(),
             "http://scruple-node:18332/"
         );
         assert_eq!(
-            normalize_rpc_url("https://node.example.com/rpc").unwrap().as_str(),
+            normalize_rpc_url("https://node.example.com/rpc")
+                .unwrap()
+                .as_str(),
             "https://node.example.com/rpc"
         );
         assert!(normalize_rpc_url("").is_err());

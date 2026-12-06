@@ -97,8 +97,8 @@ impl WebhookDispatcher {
                 "message": "ScruplePay webhook test delivery"
             }
         });
-        let payload_json = serde_json::to_string(&envelope)
-            .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+        let payload_json =
+            serde_json::to_string(&envelope).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
 
         let delivery = repo::create_webhook_delivery(
             &self.db,
@@ -179,19 +179,15 @@ impl WebhookDispatcher {
         let secret = decrypt_secret(&self.config.master_key, &webhook.secret_encrypted)
             .map_err(AppError::Internal)?;
 
-        let (client, parsed_url) = match build_ssrf_safe_client(
-            &webhook.url,
-            self.config.allow_local_webhooks,
-        )
-        .await
-        {
-            Ok(pair) => pair,
-            Err(reason) => {
-                return self
-                    .record_failure(delivery, attempt, None, None, &reason)
-                    .await;
-            }
-        };
+        let (client, parsed_url) =
+            match build_ssrf_safe_client(&webhook.url, self.config.allow_local_webhooks).await {
+                Ok(pair) => pair,
+                Err(reason) => {
+                    return self
+                        .record_failure(delivery, attempt, None, None, &reason)
+                        .await;
+                }
+            };
 
         let timestamp = Utc::now().timestamp();
         let signature = sign_webhook_payload(&secret, timestamp, &delivery.payload_json);
