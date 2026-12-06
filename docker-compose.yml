@@ -1,0 +1,95 @@
+services:
+  scruple-node:
+    build:
+      context: .
+      dockerfile: docker/scruple-node.Dockerfile
+      args:
+        SCRUPLE_REPO: ${SCRUPLE_REPO:-https://github.com/scruple-money/scruple.git}
+        SCRUPLE_REF: ${SCRUPLE_REF:-v0.0.2}
+    restart: unless-stopped
+    user: "1000:1000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      SCRUPLE_NETWORK: ${SCRUPLE_NETWORK:-mainnet}
+      SCRUPLE_P2P_PORT: ${SCRUPLE_P2P_PORT:-18333}
+      SCRUPLE_RPC_PORT: ${SCRUPLE_RPC_PORT:-18332}
+      SCRUPLE_DATA_DIR: /data
+      SCRUPLE_RPC_COOKIE: /cookie/.cookie
+      SCRUPLE_EXTERNAL_ADDR: ${SCRUPLE_EXTERNAL_ADDR:-}
+      SCRUPLE_NO_LISTEN: ${SCRUPLE_NO_LISTEN:-false}
+      SCRUPLE_NO_DNS_SEEDS: ${SCRUPLE_NO_DNS_SEEDS:-false}
+      SCRUPLE_PEERS: ${SCRUPLE_PEERS:-}
+    # Only P2P is optionally exposed. RPC (18332/28332) stays strictly internal
+    # to the `scruple-net` Docker bridge network and is NEVER published to host.
+    ports:
+      - "${SCRUPLE_P2P_BIND:-0.0.0.0}:${SCRUPLE_P2P_PORT:-18333}:${SCRUPLE_P2P_PORT:-18333}"
+    volumes:
+      - scruple-node-data:/data
+      - scruple-cookie:/cookie
+    networks:
+      - scruple-net
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "scruple info --rpc 127.0.0.1:$${SCRUPLE_RPC_PORT:-18332} --cookie /cookie/.cookie >/dev/null",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  scruple-pay:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    user: "1000:1000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      scruple-node:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      SCRUPLEPAY_BIND_ADDR: 0.0.0.0:8080
+      SCRUPLEPAY_PUBLIC_URL: ${SCRUPLEPAY_PUBLIC_URL:-http://localhost:8080}
+      SCRUPLEPAY_DATA_DIR: /data
+      SCRUPLEPAY_STATIC_DIR: /app/frontend/dist
+      SCRUPLEPAY_ALLOW_LOCAL_WEBHOOKS: ${SCRUPLEPAY_ALLOW_LOCAL_WEBHOOKS:-false}
+      SCRUPLEPAY_POLL_INTERVAL_MS: ${SCRUPLEPAY_POLL_INTERVAL_MS:-3000}
+      SCRUPLEPAY_WEBHOOK_POLL_INTERVAL_MS: ${SCRUPLEPAY_WEBHOOK_POLL_INTERVAL_MS:-2000}
+      SCRUPLE_NODE_MODE: embedded
+      SCRUPLE_NETWORK: ${SCRUPLE_NETWORK:-mainnet}
+      SCRUPLE_RPC_URL: http://scruple-node:${SCRUPLE_RPC_PORT:-18332}
+      SCRUPLE_RPC_COOKIE_PATH: /cookie/.cookie
+      RUST_LOG: ${RUST_LOG:-scruplepay=info,tower_http=info}
+    ports:
+      - "${SCRUPLEPAY_BIND_HOST:-0.0.0.0}:${SCRUPLEPAY_BIND_PORT:-8080}:8080"
+    volumes:
+      - scruplepay-data:/data
+      - scruple-cookie:/cookie:ro
+    networks:
+      - scruple-net
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  scruple-node-data:
+  scruple-cookie:
+  scruplepay-data:
+
+networks:
+  scruple-net:
+    driver: bridge

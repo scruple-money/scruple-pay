@@ -107,13 +107,28 @@ impl FromStr for NodeMode {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NodeConnectionConfig {
     pub mode: NodeMode,
     pub rpc_url: String,
     pub cookie_path: Option<PathBuf>,
     pub rpc_token: Option<String>,
     pub network: ScrupleNetwork,
+}
+
+impl fmt::Debug for NodeConnectionConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeConnectionConfig")
+            .field("mode", &self.mode)
+            .field("rpc_url", &self.rpc_url)
+            .field("cookie_path", &self.cookie_path)
+            .field(
+                "rpc_token",
+                &self.rpc_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("network", &self.network)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

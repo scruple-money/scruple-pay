@@ -1,0 +1,1330 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use axum::extract::{Path, State};
+use axum::http::header::USER_AGENT;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::Json;
+use chrono::{Duration, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::api::extractors::{require_store_access, AdminSession, GlobalAdmin, StoreRole};
+use crate::api::AppState;
+use crate::auth::crypto::{
+    decrypt_secret, encrypt_secret, generate_api_key, generate_hex_token, hash_password,
+    sha256_hex, validate_http_url, verify_password,
+};
+use crate::auth::rate_limit::ClientIp;
+use crate::auth::scopes::validate_scopes;
+use crate::auth::session::{
+    attach_cookie, build_clear_session_cookie, build_session_cookie, SESSION_TTL_SECS,
+};
+use crate::core::dto::{
+    build_invoice_response, ApiKeyCreatedResponse, ApiKeyResponse, InvoiceCountsDto,
+    InvoiceResponse, NodeSettingsResponse, PoolHealthDto, StoreResponse, StoreStatsResponse,
+    UserResponse, WalletResponse, WebhookHealthDto,
+};
+use crate::core::invoice::invalidate_invoice;
+use crate::db::repo::{self, CreateStoreParams, NewPoolAddress, UpdateStoreParams};
+use crate::error::{AppError, AppResult};
+use crate::scruple::address::parse_and_validate_address;
+use crate::types::{
+    format_grains_as_xsl, NodeConnectionConfig, NodeMode, NodeStatus, ScrupleNetwork, WalletMode,
+};
+
+const MIN_PASSWORD_LEN: usize = 12;
+
+fn validate_email(email: &str) -> AppResult<String> {
+    let trimmed = email.trim().to_ascii_lowercase();
+    let parts: Vec<&str> = trimmed.split('@').collect();
+    if parts.len() != 2 || parts[0].is_empty() || !parts[1].contains('.') || trimmed.len() > 254 {
+        return Err(AppError::bad_request(
+            "INVALID_EMAIL",
+            "Please provide a valid email address",
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn validate_password(password: &str) -> AppResult<()> {
+    if password.len() < MIN_PASSWORD_LEN {
+        return Err(AppError::bad_request(
+            "PASSWORD_TOO_SHORT",
+            format!("Password must be at least {MIN_PASSWORD_LEN} characters long"),
+        ));
+    }
+    if password.len() > 256 {
+        return Err(AppError::bad_request(
+            "PASSWORD_TOO_LONG",
+            "Password must be at most 256 characters long",
+        ));
+    }
+    Ok(())
+}
+
+fn slugify(input: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in input.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.len() < 2 {
+        format!("store-{}", generate_hex_token(4))
+    } else {
+        trimmed.chars().take(64).collect()
+    }
+}
+
+fn validate_slug(raw: &str) -> AppResult<String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.len() < 2 || s.len() > 64 {
+        return Err(AppError::bad_request(
+            "INVALID_SLUG",
+            "Store slug must be between 2 and 64 characters",
+        ));
+    }
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        || s.starts_with('-')
+        || s.ends_with('-')
+    {
+        return Err(AppError::bad_request(
+            "INVALID_SLUG",
+            "Store slug may only contain lowercase letters, numbers, and hyphens",
+        ));
+    }
+    Ok(s)
+}
+
+fn validate_brand_color(color: &str) -> AppResult<String> {
+    let trimmed = color.trim();
+    let valid = trimmed.starts_with('#')
+        && (trimmed.len() == 4 || trimmed.len() == 7)
+        && trimmed[1..].bytes().all(|b| b.is_ascii_hexdigit());
+    if !valid {
+        return Err(AppError::bad_request(
+            "INVALID_BRAND_COLOR",
+            "brand_color must be a valid hex color such as #0f766e",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+// ============================================================================
+// Bootstrap & Auth
+// ============================================================================
+
+pub async fn bootstrap_status(State(state): State<AppState>) -> AppResult<Json<Value>> {
+    let user_count = repo::count_users(&state.db).await?;
+    let network = state.scruple.current_network().await;
+    Ok(Json(json!({
+        "needs_setup": user_count == 0,
+        "network": network.as_str()
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetupRequest {
+    pub email: String,
+    pub name: String,
+    pub password: String,
+    pub store_name: Option<String>,
+}
+
+pub async fn initial_setup(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Json(req): Json<SetupRequest>,
+) -> AppResult<impl IntoResponse> {
+    state.rate_limiters.auth.check(ip)?;
+
+    if repo::count_users(&state.db).await? > 0 {
+        return Err(AppError::forbidden(
+            "ALREADY_INITIALIZED",
+            "Initial setup has already been completed",
+        ));
+    }
+
+    let email = validate_email(&req.email)?;
+    let name = req.name.trim();
+    if name.is_empty() || name.len() > 120 {
+        return Err(AppError::bad_request(
+            "INVALID_NAME",
+            "Name must be between 1 and 120 characters",
+        ));
+    }
+    validate_password(&req.password)?;
+
+    let pw_hash = hash_password(&req.password).map_err(AppError::Internal)?;
+    let store_name = req
+        .store_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Default Store")
+        .to_string();
+    let slug = slugify(&store_name);
+    let (user, store) = repo::bootstrap_initial_admin_and_store(
+        &state.db,
+        &email,
+        name,
+        &pw_hash,
+        CreateStoreParams {
+            name: store_name,
+            slug,
+            brand_color: "#0f766e".to_string(),
+            default_expiry_secs: 900,
+            required_confirmations: 1,
+            underpayment_tolerance_grains: 0,
+            logo_url: None,
+            default_redirect_url: None,
+        },
+    )
+    .await?;
+
+    let raw_token = generate_hex_token(32);
+    let token_hash = sha256_hex(&raw_token);
+    let csrf_token = generate_hex_token(32);
+    let expires_at = repo::format_rfc3339(Utc::now() + Duration::seconds(SESSION_TTL_SECS));
+    let ua = headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
+    let ip_str = ip.to_string();
+
+    repo::create_session(
+        &state.db,
+        &token_hash,
+        &user.id,
+        &csrf_token,
+        &expires_at,
+        Some(&ip_str),
+        ua,
+    )
+    .await?;
+
+    let _ = repo::insert_audit_log(
+        &state.db,
+        Some(&user.id),
+        Some(&store.id),
+        "bootstrap.setup",
+        "{}",
+        Some(&ip_str),
+    )
+    .await;
+
+    let counts = repo::get_address_pool_counts(&state.db, &store.id).await?;
+    let mut resp_headers = HeaderMap::new();
+    attach_cookie(
+        &mut resp_headers,
+        build_session_cookie(&raw_token, state.config.secure_cookies),
+    );
+
+    Ok((
+        StatusCode::CREATED,
+        resp_headers,
+        Json(json!({
+            "user": UserResponse::from(user),
+            "store": StoreResponse::from_row(store, &counts),
+            "csrf_token": csrf_token
+        })),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LoginRequest {
+    pub email: String,
+    pub password: String,
+}
+
+pub async fn login(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Json(req): Json<LoginRequest>,
+) -> AppResult<impl IntoResponse> {
+    state.rate_limiters.auth.check(ip)?;
+
+    let user = repo::get_user_by_email(&state.db, &req.email)
+        .await?
+        .ok_or_else(|| {
+            AppError::unauthorized("INVALID_CREDENTIALS", "Invalid email or password")
+        })?;
+
+    if user.is_active == 0 || !verify_password(&req.password, &user.password_hash) {
+        return Err(AppError::unauthorized(
+            "INVALID_CREDENTIALS",
+            "Invalid email or password",
+        ));
+    }
+
+    let raw_token = generate_hex_token(32);
+    let token_hash = sha256_hex(&raw_token);
+    let csrf_token = generate_hex_token(32);
+    let expires_at = repo::format_rfc3339(Utc::now() + Duration::seconds(SESSION_TTL_SECS));
+    let ua = headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
+    let ip_str = ip.to_string();
+
+    repo::create_session(
+        &state.db,
+        &token_hash,
+        &user.id,
+        &csrf_token,
+        &expires_at,
+        Some(&ip_str),
+        ua,
+    )
+    .await?;
+
+    let mut resp_headers = HeaderMap::new();
+    attach_cookie(
+        &mut resp_headers,
+        build_session_cookie(&raw_token, state.config.secure_cookies),
+    );
+
+    Ok((
+        StatusCode::OK,
+        resp_headers,
+        Json(json!({
+            "user": UserResponse::from(user),
+            "csrf_token": csrf_token
+        })),
+    ))
+}
+
+pub async fn logout(
+    State(state): State<AppState>,
+    session: AdminSession,
+) -> AppResult<impl IntoResponse> {
+    repo::delete_session(&state.db, &session.session.token_hash).await?;
+    let mut resp_headers = HeaderMap::new();
+    attach_cookie(
+        &mut resp_headers,
+        build_clear_session_cookie(state.config.secure_cookies),
+    );
+    Ok((StatusCode::OK, resp_headers, Json(json!({ "ok": true }))))
+}
+
+pub async fn auth_me(session: AdminSession) -> Json<Value> {
+    Json(json!({
+        "user": UserResponse::from(session.user),
+        "csrf_token": session.session.csrf_token
+    }))
+}
+
+// ============================================================================
+// Users (Global Admin Only)
+// ============================================================================
+
+pub async fn list_users(
+    State(state): State<AppState>,
+    _admin: GlobalAdmin,
+) -> AppResult<Json<Value>> {
+    let rows = repo::list_users(&state.db).await?;
+    let items: Vec<UserResponse> = rows.into_iter().map(UserResponse::from).collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateUserRequest {
+    pub email: String,
+    pub name: String,
+    pub password: String,
+    pub role: String,
+}
+
+pub async fn create_user(
+    State(state): State<AppState>,
+    admin: GlobalAdmin,
+    Json(req): Json<CreateUserRequest>,
+) -> AppResult<(StatusCode, Json<UserResponse>)> {
+    let email = validate_email(&req.email)?;
+    let name = req.name.trim();
+    if name.is_empty() || name.len() > 120 {
+        return Err(AppError::bad_request(
+            "INVALID_NAME",
+            "Name must be between 1 and 120 characters",
+        ));
+    }
+    validate_password(&req.password)?;
+    if !matches!(req.role.as_str(), "admin" | "user") {
+        return Err(AppError::bad_request(
+            "INVALID_ROLE",
+            "Role must be 'admin' or 'user'",
+        ));
+    }
+
+    let pw_hash = hash_password(&req.password).map_err(AppError::Internal)?;
+    let user = repo::create_user(&state.db, &email, name, &pw_hash, &req.role).await?;
+    let _ = repo::insert_audit_log(
+        &state.db,
+        Some(&admin.0.user.id),
+        None,
+        "user.created",
+        &json!({ "target_user_id": user.id, "role": user.role }).to_string(),
+        None,
+    )
+    .await;
+
+    Ok((StatusCode::CREATED, Json(UserResponse::from(user))))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateUserRequest {
+    pub name: Option<String>,
+    pub role: Option<String>,
+    pub is_active: Option<bool>,
+    pub password: Option<String>,
+}
+
+pub async fn update_user(
+    State(state): State<AppState>,
+    admin: GlobalAdmin,
+    Path(user_id): Path<String>,
+    Json(req): Json<UpdateUserRequest>,
+) -> AppResult<Json<UserResponse>> {
+    let target = repo::get_user_by_id(&state.db, &user_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("USER_NOT_FOUND", "User not found"))?;
+
+    if let Some(ref role) = req.role {
+        if !matches!(role.as_str(), "admin" | "user") {
+            return Err(AppError::bad_request(
+                "INVALID_ROLE",
+                "Role must be 'admin' or 'user'",
+            ));
+        }
+    }
+    if let Some(ref name) = req.name {
+        if name.trim().is_empty() || name.trim().len() > 120 {
+            return Err(AppError::bad_request(
+                "INVALID_NAME",
+                "Name must be between 1 and 120 characters",
+            ));
+        }
+    }
+
+    // Prevent demoting or deactivating the last active global admin.
+    let removing_admin_privileges = target.role == "admin"
+        && target.is_active != 0
+        && (req.role.as_deref() == Some("user") || req.is_active == Some(false));
+    if removing_admin_privileges && repo::count_active_admins(&state.db).await? <= 1 {
+        return Err(AppError::conflict(
+            "LAST_ADMIN_PROTECTED",
+            "Cannot demote or deactivate the last active global administrator",
+        ));
+    }
+    if user_id == admin.0.user.id && req.is_active == Some(false) {
+        return Err(AppError::conflict(
+            "CANNOT_DISABLE_SELF",
+            "You cannot deactivate your own account",
+        ));
+    }
+
+    let pw_hash = match req.password {
+        Some(ref pw) if !pw.is_empty() => {
+            validate_password(pw)?;
+            Some(hash_password(pw).map_err(AppError::Internal)?)
+        }
+        _ => None,
+    };
+
+    let updated = repo::update_user(
+        &state.db,
+        &user_id,
+        req.name.as_deref(),
+        req.role.as_deref(),
+        req.is_active,
+        pw_hash.as_deref(),
+    )
+    .await?;
+
+    Ok(Json(UserResponse::from(updated)))
+}
+
+pub async fn delete_user(
+    State(state): State<AppState>,
+    admin: GlobalAdmin,
+    Path(user_id): Path<String>,
+) -> AppResult<StatusCode> {
+    if user_id == admin.0.user.id {
+        return Err(AppError::conflict(
+            "CANNOT_DELETE_SELF",
+            "You cannot delete your own account",
+        ));
+    }
+    let target = repo::get_user_by_id(&state.db, &user_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("USER_NOT_FOUND", "User not found"))?;
+    if target.role == "admin"
+        && target.is_active != 0
+        && repo::count_active_admins(&state.db).await? <= 1
+    {
+        return Err(AppError::conflict(
+            "LAST_ADMIN_PROTECTED",
+            "Cannot delete the last active global administrator",
+        ));
+    }
+
+    repo::delete_user(&state.db, &user_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ============================================================================
+// Stores & Membership
+// ============================================================================
+
+pub async fn list_stores(
+    State(state): State<AppState>,
+    session: AdminSession,
+) -> AppResult<Json<Value>> {
+    let stores =
+        repo::list_stores_for_user(&state.db, &session.user.id, session.is_global_admin()).await?;
+    let mut items = Vec::with_capacity(stores.len());
+    for s in stores {
+        let counts = repo::get_address_pool_counts(&state.db, &s.id).await?;
+        items.push(StoreResponse::from_row(s, &counts));
+    }
+    Ok(Json(json!({ "items": items })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateStoreRequest {
+    pub name: String,
+    pub slug: Option<String>,
+    pub brand_color: Option<String>,
+    pub default_expiry_secs: Option<i64>,
+    pub required_confirmations: Option<i64>,
+    pub underpayment_tolerance_grains: Option<i64>,
+    pub logo_url: Option<String>,
+    pub default_redirect_url: Option<String>,
+}
+
+pub async fn create_store(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Json(req): Json<CreateStoreRequest>,
+) -> AppResult<(StatusCode, Json<StoreResponse>)> {
+    let name = req.name.trim();
+    if name.is_empty() || name.len() > 120 {
+        return Err(AppError::bad_request(
+            "INVALID_NAME",
+            "Store name must be between 1 and 120 characters",
+        ));
+    }
+    let slug = match req.slug {
+        Some(ref s) if !s.trim().is_empty() => validate_slug(s)?,
+        _ => slugify(name),
+    };
+    let brand_color = match req.brand_color {
+        Some(ref c) if !c.trim().is_empty() => validate_brand_color(c)?,
+        _ => "#0f766e".to_string(),
+    };
+    let default_expiry_secs = req.default_expiry_secs.unwrap_or(900);
+    if !(60..=86_400).contains(&default_expiry_secs) {
+        return Err(AppError::bad_request(
+            "INVALID_EXPIRY",
+            "default_expiry_secs must be between 60 and 86400",
+        ));
+    }
+    let required_confirmations = req.required_confirmations.unwrap_or(1);
+    if !(0..=12).contains(&required_confirmations) {
+        return Err(AppError::bad_request(
+            "INVALID_CONFIRMATIONS",
+            "required_confirmations must be between 0 and 12",
+        ));
+    }
+    let underpayment_tolerance_grains = req.underpayment_tolerance_grains.unwrap_or(0);
+    if underpayment_tolerance_grains < 0 {
+        return Err(AppError::bad_request(
+            "INVALID_TOLERANCE",
+            "underpayment_tolerance_grains cannot be negative",
+        ));
+    }
+    let logo_url = match req.logo_url {
+        Some(ref u) if !u.trim().is_empty() => {
+            Some(validate_http_url(u).map_err(|e| AppError::bad_request("INVALID_URL", e))?)
+        }
+        _ => None,
+    };
+    let default_redirect_url = match req.default_redirect_url {
+        Some(ref u) if !u.trim().is_empty() => {
+            Some(validate_http_url(u).map_err(|e| AppError::bad_request("INVALID_URL", e))?)
+        }
+        _ => None,
+    };
+
+    let store = repo::create_store_with_owner(
+        &state.db,
+        &session.user.id,
+        CreateStoreParams {
+            name: name.to_string(),
+            slug,
+            brand_color,
+            default_expiry_secs,
+            required_confirmations,
+            underpayment_tolerance_grains,
+            logo_url,
+            default_redirect_url,
+        },
+    )
+    .await?;
+
+    let counts = repo::get_address_pool_counts(&state.db, &store.id).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(StoreResponse::from_row(store, &counts)),
+    ))
+}
+
+pub async fn get_store(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+) -> AppResult<Json<StoreResponse>> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Viewer).await?;
+    let store = repo::get_store_by_id(&state.db, &store_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("STORE_NOT_FOUND", "Store not found"))?;
+    let counts = repo::get_address_pool_counts(&state.db, &store_id).await?;
+    Ok(Json(StoreResponse::from_row(store, &counts)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateStoreRequest {
+    pub name: Option<String>,
+    pub slug: Option<String>,
+    pub low_pool_threshold: Option<i64>,
+    pub default_expiry_secs: Option<i64>,
+    pub required_confirmations: Option<i64>,
+    pub underpayment_tolerance_grains: Option<i64>,
+    pub brand_color: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub logo_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub default_redirect_url: Option<Option<String>>,
+}
+
+fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
+pub async fn update_store(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+    Json(req): Json<UpdateStoreRequest>,
+) -> AppResult<Json<StoreResponse>> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Manager).await?;
+
+    if let Some(ref name) = req.name {
+        if name.trim().is_empty() || name.trim().len() > 120 {
+            return Err(AppError::bad_request(
+                "INVALID_NAME",
+                "Store name must be between 1 and 120 characters",
+            ));
+        }
+    }
+    let slug = match req.slug {
+        Some(ref s) => Some(validate_slug(s)?),
+        None => None,
+    };
+    if let Some(t) = req.low_pool_threshold {
+        if !(0..=100_000).contains(&t) {
+            return Err(AppError::bad_request(
+                "INVALID_THRESHOLD",
+                "low_pool_threshold must be between 0 and 100000",
+            ));
+        }
+    }
+    if let Some(exp) = req.default_expiry_secs {
+        if !(60..=86_400).contains(&exp) {
+            return Err(AppError::bad_request(
+                "INVALID_EXPIRY",
+                "default_expiry_secs must be between 60 and 86400",
+            ));
+        }
+    }
+    if let Some(confs) = req.required_confirmations {
+        if !(0..=12).contains(&confs) {
+            return Err(AppError::bad_request(
+                "INVALID_CONFIRMATIONS",
+                "required_confirmations must be between 0 and 12",
+            ));
+        }
+    }
+    if let Some(tol) = req.underpayment_tolerance_grains {
+        if tol < 0 {
+            return Err(AppError::bad_request(
+                "INVALID_TOLERANCE",
+                "underpayment_tolerance_grains cannot be negative",
+            ));
+        }
+    }
+    let brand_color = match req.brand_color {
+        Some(ref c) => Some(validate_brand_color(c)?),
+        None => None,
+    };
+    let logo_url = match req.logo_url {
+        Some(Some(ref u)) if !u.trim().is_empty() => Some(Some(
+            validate_http_url(u).map_err(|e| AppError::bad_request("INVALID_URL", e))?,
+        )),
+        Some(_) => Some(None),
+        None => None,
+    };
+    let default_redirect_url = match req.default_redirect_url {
+        Some(Some(ref u)) if !u.trim().is_empty() => Some(Some(
+            validate_http_url(u).map_err(|e| AppError::bad_request("INVALID_URL", e))?,
+        )),
+        Some(_) => Some(None),
+        None => None,
+    };
+
+    let updated = repo::update_store(
+        &state.db,
+        &store_id,
+        UpdateStoreParams {
+            name: req.name,
+            slug,
+            low_pool_threshold: req.low_pool_threshold,
+            default_expiry_secs: req.default_expiry_secs,
+            required_confirmations: req.required_confirmations,
+            underpayment_tolerance_grains: req.underpayment_tolerance_grains,
+            brand_color,
+            logo_url,
+            default_redirect_url,
+        },
+    )
+    .await?;
+
+    let counts = repo::get_address_pool_counts(&state.db, &store_id).await?;
+    Ok(Json(StoreResponse::from_row(updated, &counts)))
+}
+
+pub async fn delete_store(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+) -> AppResult<StatusCode> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Owner).await?;
+    repo::delete_store(&state.db, &store_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn list_store_members(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+) -> AppResult<Json<Value>> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Viewer).await?;
+    let items = repo::list_store_members(&state.db, &store_id).await?;
+    Ok(Json(json!({ "items": items })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddStoreMemberRequest {
+    pub email: String,
+    pub role: String,
+}
+
+pub async fn add_store_member(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+    Json(req): Json<AddStoreMemberRequest>,
+) -> AppResult<(StatusCode, Json<Value>)> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Owner).await?;
+    if !matches!(req.role.as_str(), "owner" | "manager" | "viewer") {
+        return Err(AppError::bad_request(
+            "INVALID_ROLE",
+            "Store member role must be 'owner', 'manager', or 'viewer'",
+        ));
+    }
+    let user = repo::get_user_by_email(&state.db, &req.email)
+        .await?
+        .ok_or_else(|| {
+            AppError::not_found("USER_NOT_FOUND", "No user found with that email address")
+        })?;
+
+    repo::upsert_store_member(&state.db, &store_id, &user.id, &req.role).await?;
+    let members = repo::list_store_members(&state.db, &store_id).await?;
+    let member = members
+        .into_iter()
+        .find(|m| m.user_id == user.id)
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("added store member missing")))?;
+    Ok((StatusCode::CREATED, Json(json!(member))))
+}
+
+pub async fn remove_store_member(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path((store_id, user_id)): Path<(String, String)>,
+) -> AppResult<StatusCode> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Owner).await?;
+    let removed = repo::remove_store_member(&state.db, &store_id, &user_id).await?;
+    if !removed {
+        return Err(AppError::not_found(
+            "MEMBER_NOT_FOUND",
+            "Store member not found",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ============================================================================
+// Dashboard Stats & Admin Invoice Invalidate
+// ============================================================================
+
+pub async fn store_stats(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+) -> AppResult<Json<StoreStatsResponse>> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Viewer).await?;
+    let store = repo::get_store_by_id(&state.db, &store_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("STORE_NOT_FOUND", "Store not found"))?;
+    let inv_stats = repo::get_store_invoice_stats(&state.db, &store_id).await?;
+    let pool_counts = repo::get_address_pool_counts(&state.db, &store_id).await?;
+    let (wh_total, wh_enabled, wh_failed_24h, wh_dead_24h) =
+        repo::get_store_webhook_health(&state.db, &store_id).await?;
+    let (recent_rows, _) =
+        repo::list_invoices_for_store(&state.db, &store_id, None, None, 10, 0).await?;
+
+    let mut recent_invoices = Vec::with_capacity(recent_rows.len());
+    for r in recent_rows {
+        let payments = repo::list_invoice_payments(&state.db, &r.id).await?;
+        recent_invoices.push(build_invoice_response(
+            &r,
+            payments,
+            &state.config.public_url,
+        ));
+    }
+
+    let settled_grains = inv_stats.total_settled_grains.max(0) as u64;
+    let total_invoices = inv_stats.count_new
+        + inv_stats.count_processing
+        + inv_stats.count_settled
+        + inv_stats.count_expired
+        + inv_stats.count_invalid;
+    let low_pool_warning =
+        store.wallet_mode == "address_pool" && pool_counts.available <= store.low_pool_threshold;
+
+    Ok(Json(StoreStatsResponse {
+        store_id,
+        total_settled_grains: settled_grains,
+        total_settled_xsl: format_grains_as_xsl(settled_grains),
+        counts: InvoiceCountsDto {
+            new: inv_stats.count_new,
+            processing: inv_stats.count_processing,
+            settled: inv_stats.count_settled,
+            expired: inv_stats.count_expired,
+            invalid: inv_stats.count_invalid,
+            total: total_invoices,
+        },
+        pool: PoolHealthDto {
+            wallet_mode: store.wallet_mode,
+            available_addresses: pool_counts.available,
+            assigned_addresses: pool_counts.assigned,
+            retired_addresses: pool_counts.retired,
+            low_pool_threshold: store.low_pool_threshold,
+            low_pool_warning,
+        },
+        webhooks: WebhookHealthDto {
+            total: wh_total,
+            enabled: wh_enabled,
+            failed_deliveries_24h: wh_failed_24h,
+            dead_deliveries_24h: wh_dead_24h,
+        },
+        recent_invoices,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct InvalidateInvoiceRequest {
+    pub reason: Option<String>,
+}
+
+pub async fn admin_invalidate_invoice(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path((store_id, invoice_id)): Path<(String, String)>,
+    body: Option<Json<InvalidateInvoiceRequest>>,
+) -> AppResult<Json<InvoiceResponse>> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Manager).await?;
+    let reason = body.and_then(|Json(b)| b.reason);
+    let resp = invalidate_invoice(
+        &state.db,
+        state.scruple.as_ref(),
+        &state.event_bus,
+        &state.webhooks,
+        &state.config.public_url,
+        &store_id,
+        &invoice_id,
+        reason,
+    )
+    .await?;
+    Ok(Json(resp))
+}
+
+// ============================================================================
+// Watch-Only Wallet Management
+// ============================================================================
+
+pub async fn get_wallet(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+) -> AppResult<Json<WalletResponse>> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Viewer).await?;
+    let store = repo::get_store_by_id(&state.db, &store_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("STORE_NOT_FOUND", "Store not found"))?;
+    let counts = repo::get_address_pool_counts(&state.db, &store_id).await?;
+    let addresses = repo::list_store_addresses(&state.db, &store_id, 200).await?;
+    Ok(Json(WalletResponse::build(&store, &counts, addresses)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateWalletRequest {
+    pub wallet_mode: String,
+    pub static_address: Option<String>,
+    pub low_pool_threshold: Option<i64>,
+}
+
+pub async fn update_wallet(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+    Json(req): Json<UpdateWalletRequest>,
+) -> AppResult<Json<WalletResponse>> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Manager).await?;
+
+    let mode: WalletMode = req
+        .wallet_mode
+        .parse()
+        .map_err(|e| AppError::bad_request("INVALID_WALLET_MODE", e))?;
+
+    if let Some(t) = req.low_pool_threshold {
+        if !(0..=100_000).contains(&t) {
+            return Err(AppError::bad_request(
+                "INVALID_THRESHOLD",
+                "low_pool_threshold must be between 0 and 100000",
+            ));
+        }
+    }
+
+    let network = state.scruple.current_network().await;
+    let existing = repo::get_store_by_id(&state.db, &store_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("STORE_NOT_FOUND", "Store not found"))?;
+
+    let (static_addr, static_hash, static_ver) = match mode {
+        WalletMode::StaticAddress => {
+            let raw = req
+                .static_address
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AppError::bad_request(
+                        "MISSING_STATIC_ADDRESS",
+                        "static_address is required when wallet_mode is 'static_address'",
+                    )
+                })?;
+            let parsed = parse_and_validate_address(raw, network)
+                .map_err(|msg| AppError::bad_request("INVALID_ADDRESS", msg))?;
+            (
+                Some(parsed.canonical_bech32m),
+                Some(parsed.addr_hash_hex),
+                Some(i64::from(parsed.version)),
+            )
+        }
+        WalletMode::AddressPool => {
+            if let Some(raw) = req
+                .static_address
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let parsed = parse_and_validate_address(raw, network)
+                    .map_err(|msg| AppError::bad_request("INVALID_ADDRESS", msg))?;
+                (
+                    Some(parsed.canonical_bech32m),
+                    Some(parsed.addr_hash_hex),
+                    Some(i64::from(parsed.version)),
+                )
+            } else {
+                (
+                    existing.static_address,
+                    existing.static_addr_hash,
+                    existing.static_addr_version,
+                )
+            }
+        }
+    };
+
+    let updated = repo::update_store_wallet(
+        &state.db,
+        &store_id,
+        mode,
+        static_addr.as_deref(),
+        static_hash.as_deref(),
+        static_ver,
+        req.low_pool_threshold,
+    )
+    .await?;
+
+    let counts = repo::get_address_pool_counts(&state.db, &store_id).await?;
+    let addresses = repo::list_store_addresses(&state.db, &store_id, 200).await?;
+    Ok(Json(WalletResponse::build(&updated, &counts, addresses)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BulkImportAddressesRequest {
+    pub addresses: Vec<String>,
+    pub label: Option<String>,
+    pub skip_seen_check: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct InvalidAddressItem {
+    pub address: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BulkImportAddressesResponse {
+    pub imported: usize,
+    pub skipped_duplicate: usize,
+    pub skipped_used_on_chain: usize,
+    pub invalid: Vec<InvalidAddressItem>,
+}
+
+pub async fn bulk_import_addresses(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+    Json(req): Json<BulkImportAddressesRequest>,
+) -> AppResult<Json<BulkImportAddressesResponse>> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Manager).await?;
+
+    if req.addresses.len() > 10_000 {
+        return Err(AppError::bad_request(
+            "TOO_MANY_ADDRESSES",
+            "Maximum 10,000 addresses per import batch",
+        ));
+    }
+
+    let network = state.scruple.current_network().await;
+    let label = req
+        .label
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut invalid = Vec::new();
+    let mut skipped_duplicate = 0usize;
+    let mut batch_seen_hashes = HashSet::new();
+    let mut candidates = Vec::new();
+
+    for raw in req.addresses {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match parse_and_validate_address(trimmed, network) {
+            Ok(parsed) => {
+                if !batch_seen_hashes.insert(parsed.addr_hash_hex.clone()) {
+                    skipped_duplicate += 1;
+                    continue;
+                }
+                candidates.push(NewPoolAddress {
+                    address: parsed.canonical_bech32m,
+                    addr_hash: parsed.addr_hash_hex,
+                    addr_version: i64::from(parsed.version),
+                    label: label.clone(),
+                });
+            }
+            Err(reason) => {
+                invalid.push(InvalidAddressItem {
+                    address: trimmed.to_string(),
+                    reason,
+                });
+            }
+        }
+    }
+
+    let mut skipped_used_on_chain = 0usize;
+    let skip_seen = req.skip_seen_check.unwrap_or(false);
+
+    if !skip_seen && !candidates.is_empty() {
+        let hashes: Vec<String> = candidates.iter().map(|c| c.addr_hash.clone()).collect();
+        let used_hashes = state
+            .scruple
+            .seen_addresses(&hashes)
+            .await
+            .map_err(|err| {
+                AppError::service_unavailable(
+                    "NODE_UNAVAILABLE",
+                    format!(
+                        "Cannot verify unused addresses against Scruple node ({err}). Connect the node or explicitly set skip_seen_check=true."
+                    ),
+                )
+            })?;
+
+        let before = candidates.len();
+        candidates.retain(|c| !used_hashes.contains(&c.addr_hash));
+        skipped_used_on_chain = before - candidates.len();
+    }
+
+    let (imported, db_duplicates) =
+        repo::bulk_insert_store_addresses(&state.db, &store_id, &candidates).await?;
+    skipped_duplicate += db_duplicates;
+
+    Ok(Json(BulkImportAddressesResponse {
+        imported,
+        skipped_duplicate,
+        skipped_used_on_chain,
+        invalid,
+    }))
+}
+
+pub async fn delete_pool_address(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path((store_id, address_id)): Path<(String, String)>,
+) -> AppResult<StatusCode> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Manager).await?;
+    let removed = repo::retire_available_address(&state.db, &store_id, &address_id).await?;
+    if !removed {
+        return Err(AppError::not_found(
+            "ADDRESS_NOT_FOUND",
+            "Available pool address not found (assigned addresses cannot be deleted)",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ============================================================================
+// API Keys
+// ============================================================================
+
+pub async fn list_api_keys(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+) -> AppResult<Json<Value>> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Viewer).await?;
+    let rows = repo::list_api_keys_for_store(&state.db, &store_id).await?;
+    let items: Vec<ApiKeyResponse> = rows.into_iter().map(ApiKeyResponse::from).collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateApiKeyRequest {
+    pub label: String,
+    pub scopes: Vec<String>,
+}
+
+pub async fn create_api_key(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+    Json(req): Json<CreateApiKeyRequest>,
+) -> AppResult<(StatusCode, Json<ApiKeyCreatedResponse>)> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Manager).await?;
+    let label = req.label.trim();
+    if label.is_empty() || label.len() > 120 {
+        return Err(AppError::bad_request(
+            "INVALID_LABEL",
+            "API key label must be between 1 and 120 characters",
+        ));
+    }
+    let scopes = validate_scopes(&req.scopes)
+        .map_err(|msg| AppError::bad_request("INVALID_SCOPES", msg))?;
+    let scopes_json =
+        serde_json::to_string(&scopes).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+
+    let (token, prefix, hash) = generate_api_key();
+    let row = repo::create_api_key(
+        &state.db,
+        &store_id,
+        &session.user.id,
+        label,
+        &prefix,
+        &hash,
+        &scopes_json,
+    )
+    .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(ApiKeyCreatedResponse {
+            id: row.id,
+            store_id: row.store_id,
+            label: row.label,
+            key_prefix: row.key_prefix,
+            scopes,
+            last_used_at: row.last_used_at,
+            revoked_at: row.revoked_at,
+            created_at: row.created_at,
+            token,
+        }),
+    ))
+}
+
+pub async fn revoke_api_key(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path((store_id, key_id)): Path<(String, String)>,
+) -> AppResult<StatusCode> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Manager).await?;
+    let revoked = repo::revoke_api_key(&state.db, &store_id, &key_id).await?;
+    if !revoked {
+        return Err(AppError::not_found(
+            "API_KEY_NOT_FOUND",
+            "Active API key not found",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ============================================================================
+// Node Status & Live Connection Settings
+// ============================================================================
+
+pub async fn get_node_status(
+    State(state): State<AppState>,
+    _session: AdminSession,
+) -> Json<NodeStatus> {
+    Json(state.scruple.get_node_status().await)
+}
+
+pub async fn get_node_settings(
+    State(state): State<AppState>,
+    _admin: GlobalAdmin,
+) -> AppResult<Json<NodeSettingsResponse>> {
+    if let Some(row) = repo::get_node_settings(&state.db).await? {
+        return Ok(Json(NodeSettingsResponse::from(row)));
+    }
+    Ok(Json(NodeSettingsResponse {
+        mode: state.config.default_node.mode.as_str().to_string(),
+        rpc_url: state.config.default_node.rpc_url.clone(),
+        cookie_path: state
+            .config
+            .default_node
+            .cookie_path
+            .as_ref()
+            .map(|p| p.display().to_string()),
+        network: state.config.default_node.network.as_str().to_string(),
+        has_manual_token: state.config.default_node.rpc_token.is_some(),
+        updated_at: repo::now_rfc3339(),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateNodeSettingsRequest {
+    pub mode: String,
+    pub rpc_url: String,
+    pub cookie_path: Option<String>,
+    pub rpc_token: Option<String>,
+    pub clear_rpc_token: Option<bool>,
+    pub network: String,
+}
+
+pub async fn update_node_settings(
+    State(state): State<AppState>,
+    admin: GlobalAdmin,
+    Json(req): Json<UpdateNodeSettingsRequest>,
+) -> AppResult<Json<Value>> {
+    let mode: NodeMode = req
+        .mode
+        .parse()
+        .map_err(|e| AppError::bad_request("INVALID_NODE_MODE", e))?;
+    let network: ScrupleNetwork = req
+        .network
+        .parse()
+        .map_err(|e| AppError::bad_request("INVALID_NETWORK", e))?;
+    let rpc_url = validate_http_url(&req.rpc_url)
+        .map_err(|e| AppError::bad_request("INVALID_RPC_URL", e))?;
+
+    let cookie_path = req
+        .cookie_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let existing = repo::get_node_settings(&state.db).await?;
+    let (rpc_token_plain, rpc_token_encrypted) = if req.clear_rpc_token.unwrap_or(false) {
+        (None, None)
+    } else if let Some(tok) = req
+        .rpc_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let enc = encrypt_secret(&state.config.master_key, tok).map_err(AppError::Internal)?;
+        (Some(tok.to_string()), Some(enc))
+    } else if let Some(ref prev) = existing {
+        let plain = match prev.rpc_token_encrypted.as_deref() {
+            Some(enc) => Some(
+                decrypt_secret(&state.config.master_key, enc).map_err(AppError::Internal)?,
+            ),
+            None => None,
+        };
+        (plain, prev.rpc_token_encrypted.clone())
+    } else {
+        let plain = state.config.default_node.rpc_token.clone();
+        let enc = match plain.as_deref() {
+            Some(tok) => Some(
+                encrypt_secret(&state.config.master_key, tok).map_err(AppError::Internal)?,
+            ),
+            None => None,
+        };
+        (plain, enc)
+    };
+
+    let row = repo::upsert_node_settings(
+        &state.db,
+        mode.as_str(),
+        &rpc_url,
+        cookie_path.as_deref(),
+        rpc_token_encrypted.as_deref(),
+        network.as_str(),
+    )
+    .await?;
+
+    let conn_cfg = NodeConnectionConfig {
+        mode,
+        rpc_url,
+        cookie_path: cookie_path.map(PathBuf::from),
+        rpc_token: rpc_token_plain,
+        network,
+    };
+
+    let status = state.scruple.update_connection(conn_cfg).await?;
+    let _ = repo::insert_audit_log(
+        &state.db,
+        Some(&admin.0.user.id),
+        None,
+        "node.settings_updated",
+        &json!({ "mode": row.mode, "network": row.network }).to_string(),
+        None,
+    )
+    .await;
+
+    Ok(Json(json!({
+        "settings": NodeSettingsResponse::from(row),
+        "status": status
+    })))
+}

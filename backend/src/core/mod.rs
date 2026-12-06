@@ -1,2 +1,6 @@
-//! Invoice state machine, payment watcher, expiry worker, address pool allocator, and SSE bus.
-//! Owned by `backend-core` in Phase 2.
+//! Invoice state machine, payment watcher, expiry worker, address pool allocator, DTOs, and SSE bus.
+
+pub mod dto;
+pub mod events;
+pub mod invoice;
+pub mod watcher;

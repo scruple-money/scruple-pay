@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
@@ -8,7 +9,7 @@ use rand::RngCore;
 
 use crate::types::{NodeConnectionConfig, NodeMode, ScrupleNetwork};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AppConfig {
     pub bind_addr: SocketAddr,
     pub public_url: String,
@@ -21,6 +22,24 @@ pub struct AppConfig {
     pub default_node: NodeConnectionConfig,
     pub poll_interval_ms: u64,
     pub webhook_poll_interval_ms: u64,
+}
+
+impl fmt::Debug for AppConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppConfig")
+            .field("bind_addr", &self.bind_addr)
+            .field("public_url", &self.public_url)
+            .field("data_dir", &self.data_dir)
+            .field("database_url", &self.database_url)
+            .field("static_dir", &self.static_dir)
+            .field("master_key", &"[REDACTED]")
+            .field("secure_cookies", &self.secure_cookies)
+            .field("allow_local_webhooks", &self.allow_local_webhooks)
+            .field("default_node", &self.default_node)
+            .field("poll_interval_ms", &self.poll_interval_ms)
+            .field("webhook_poll_interval_ms", &self.webhook_poll_interval_ms)
+            .finish()
+    }
 }
 
 impl AppConfig {
@@ -174,4 +193,36 @@ fn parse_master_key_hex(s: &str) -> Result<[u8; 32]> {
     let mut arr = [0u8; 32];
     arr.copy_from_slice(&bytes);
     Ok(arr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_master_key_and_rpc_token() {
+        let cfg = AppConfig {
+            bind_addr: "127.0.0.1:8080".parse().unwrap(),
+            public_url: "http://localhost:8080".to_string(),
+            data_dir: PathBuf::from("/tmp/data"),
+            database_url: "sqlite::memory:".to_string(),
+            static_dir: PathBuf::from("./frontend/dist"),
+            master_key: [0xAB; 32],
+            secure_cookies: false,
+            allow_local_webhooks: false,
+            default_node: NodeConnectionConfig {
+                mode: NodeMode::External,
+                rpc_url: "http://127.0.0.1:18332".to_string(),
+                cookie_path: None,
+                rpc_token: Some("super-secret-rpc-cookie-token".to_string()),
+                network: ScrupleNetwork::Devnet,
+            },
+            poll_interval_ms: 3000,
+            webhook_poll_interval_ms: 2000,
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(!rendered.contains("super-secret-rpc-cookie-token"));
+        assert!(!rendered.contains("171, 171, 171"));
+    }
 }

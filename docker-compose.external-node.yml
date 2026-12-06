@@ -1,0 +1,55 @@
+# Standalone Compose deployment connecting ScruplePay to an external Scruple
+# validating node (with `--txindex` enabled) without running an embedded node.
+#
+# Usage:
+#   docker compose -f docker-compose.external-node.yml up -d
+#
+# Configure SCRUPLE_NETWORK, SCRUPLE_RPC_URL, and either SCRUPLE_RPC_TOKEN or
+# a read-only mounted `.cookie` file + SCRUPLE_RPC_COOKIE_PATH in `.env`.
+
+services:
+  scruple-pay:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    user: "1000:1000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      SCRUPLEPAY_BIND_ADDR: 0.0.0.0:8080
+      SCRUPLEPAY_PUBLIC_URL: ${SCRUPLEPAY_PUBLIC_URL:-http://localhost:8080}
+      SCRUPLEPAY_DATA_DIR: /data
+      SCRUPLEPAY_STATIC_DIR: /app/frontend/dist
+      SCRUPLEPAY_ALLOW_LOCAL_WEBHOOKS: ${SCRUPLEPAY_ALLOW_LOCAL_WEBHOOKS:-false}
+      SCRUPLEPAY_POLL_INTERVAL_MS: ${SCRUPLEPAY_POLL_INTERVAL_MS:-3000}
+      SCRUPLEPAY_WEBHOOK_POLL_INTERVAL_MS: ${SCRUPLEPAY_WEBHOOK_POLL_INTERVAL_MS:-2000}
+      SCRUPLE_NODE_MODE: external
+      SCRUPLE_NETWORK: ${SCRUPLE_NETWORK:-mainnet}
+      SCRUPLE_RPC_URL: ${SCRUPLE_RPC_URL:-http://host.docker.internal:18332}
+      SCRUPLE_RPC_COOKIE_PATH: ${SCRUPLE_RPC_COOKIE_PATH:-}
+      SCRUPLE_RPC_TOKEN: ${SCRUPLE_RPC_TOKEN:-}
+      RUST_LOG: ${RUST_LOG:-scruplepay=info,tower_http=info}
+    ports:
+      - "${SCRUPLEPAY_BIND_HOST:-0.0.0.0}:${SCRUPLEPAY_BIND_PORT:-8080}:8080"
+    volumes:
+      - scruplepay-data:/data
+      # To use a host node's auto-reloading `.cookie` file (must be readable by
+      # UID/GID 1000:1000), uncomment below and set SCRUPLE_RPC_COOKIE_PATH=/cookie/.cookie:
+      # - /path/to/scruple/data/.cookie:/cookie/.cookie:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  scruplepay-data:

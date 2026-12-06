@@ -1,5 +1,7 @@
-//! SQLite WAL database pool, migrations, and queries.
-//! Owned by `backend-core` in Phase 2.
+//! SQLite WAL database pool, migrations, models, and repositories.
+
+pub mod models;
+pub mod repo;
 
 use std::str::FromStr;
 use std::time::Duration;

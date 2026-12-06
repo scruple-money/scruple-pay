@@ -1,0 +1,260 @@
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use sqlx::FromRow;
+
+#[derive(Clone, FromRow)]
+pub struct UserRow {
+    pub id: String,
+    pub email: String,
+    pub name: String,
+    pub password_hash: String,
+    pub role: String,
+    pub is_active: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl fmt::Debug for UserRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserRow")
+            .field("id", &self.id)
+            .field("email", &self.email)
+            .field("name", &self.name)
+            .field("password_hash", &"[REDACTED]")
+            .field("role", &self.role)
+            .field("is_active", &self.is_active)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+#[derive(Clone, FromRow)]
+pub struct SessionRow {
+    pub token_hash: String,
+    pub user_id: String,
+    pub csrf_token: String,
+    pub expires_at: String,
+    pub ip_address: Option<String>,
+    pub user_agent: Option<String>,
+    pub created_at: String,
+}
+
+impl fmt::Debug for SessionRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionRow")
+            .field("token_hash", &"[REDACTED]")
+            .field("user_id", &self.user_id)
+            .field("csrf_token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .field("ip_address", &self.ip_address)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
+#[derive(Clone, FromRow)]
+pub struct NodeSettingsRow {
+    pub id: i64,
+    pub mode: String,
+    pub rpc_url: String,
+    pub cookie_path: Option<String>,
+    pub rpc_token_encrypted: Option<String>,
+    pub network: String,
+    pub updated_at: String,
+}
+
+impl fmt::Debug for NodeSettingsRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeSettingsRow")
+            .field("id", &self.id)
+            .field("mode", &self.mode)
+            .field("rpc_url", &self.rpc_url)
+            .field("cookie_path", &self.cookie_path)
+            .field(
+                "rpc_token_encrypted",
+                &self.rpc_token_encrypted.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("network", &self.network)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct StoreRow {
+    pub id: String,
+    pub name: String,
+    pub slug: String,
+    pub wallet_mode: String,
+    pub static_address: Option<String>,
+    pub static_addr_hash: Option<String>,
+    pub static_addr_version: Option<i64>,
+    pub low_pool_threshold: i64,
+    pub default_expiry_secs: i64,
+    pub required_confirmations: i64,
+    pub underpayment_tolerance_grains: i64,
+    pub brand_color: String,
+    pub logo_url: Option<String>,
+    pub default_redirect_url: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct StoreMemberRow {
+    pub store_id: String,
+    pub user_id: String,
+    pub role: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct StoreMemberWithUserRow {
+    pub store_id: String,
+    pub user_id: String,
+    pub email: String,
+    pub name: String,
+    pub user_role: String,
+    pub role: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct StoreAddressRow {
+    pub id: String,
+    pub store_id: String,
+    pub address: String,
+    pub addr_hash: String,
+    pub addr_version: i64,
+    pub label: Option<String>,
+    pub status: String,
+    pub assigned_invoice_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AddressPoolCounts {
+    pub available: i64,
+    pub assigned: i64,
+    pub retired: i64,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct InvoiceRow {
+    pub id: String,
+    pub store_id: String,
+    pub order_id: Option<String>,
+    pub description: Option<String>,
+    pub amount_grains: i64,
+    pub received_grains: i64,
+    pub confirmed_grains: i64,
+    pub payment_address: String,
+    pub payment_addr_hash: String,
+    pub payment_addr_version: i64,
+    pub payment_uri: String,
+    pub required_confirmations: i64,
+    pub status: String,
+    pub status_reason: Option<String>,
+    pub double_spend_detected: i64,
+    pub metadata_json: String,
+    pub redirect_url: Option<String>,
+    pub expires_at: String,
+    pub paid_at: Option<String>,
+    pub settled_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct InvoicePaymentRow {
+    pub id: String,
+    pub invoice_id: String,
+    pub txid: String,
+    pub out_index: i64,
+    pub amount_grains: i64,
+    pub confirmations: i64,
+    pub block_height: Option<i64>,
+    pub double_spend_detected: i64,
+    pub first_seen_at: String,
+    pub confirmed_at: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Clone, FromRow)]
+pub struct ApiKeyRow {
+    pub id: String,
+    pub store_id: String,
+    pub created_by_user_id: String,
+    pub label: String,
+    pub key_prefix: String,
+    pub key_hash: String,
+    pub scopes_json: String,
+    pub last_used_at: Option<String>,
+    pub revoked_at: Option<String>,
+    pub created_at: String,
+}
+
+impl fmt::Debug for ApiKeyRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiKeyRow")
+            .field("id", &self.id)
+            .field("store_id", &self.store_id)
+            .field("created_by_user_id", &self.created_by_user_id)
+            .field("label", &self.label)
+            .field("key_prefix", &self.key_prefix)
+            .field("key_hash", &"[REDACTED]")
+            .field("scopes_json", &self.scopes_json)
+            .field("last_used_at", &self.last_used_at)
+            .field("revoked_at", &self.revoked_at)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
+#[derive(Clone, FromRow)]
+pub struct WebhookRow {
+    pub id: String,
+    pub store_id: String,
+    pub url: String,
+    pub secret_encrypted: String,
+    pub events_json: String,
+    pub enabled: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl fmt::Debug for WebhookRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebhookRow")
+            .field("id", &self.id)
+            .field("store_id", &self.store_id)
+            .field("url", &self.url)
+            .field("secret_encrypted", &"[REDACTED]")
+            .field("events_json", &self.events_json)
+            .field("enabled", &self.enabled)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct WebhookDeliveryRow {
+    pub id: String,
+    pub webhook_id: String,
+    pub store_id: String,
+    pub invoice_id: Option<String>,
+    pub event_type: String,
+    pub payload_json: String,
+    pub attempt: i64,
+    pub max_attempts: i64,
+    pub status: String,
+    pub http_status: Option<i64>,
+    pub response_body_snippet: Option<String>,
+    pub error_message: Option<String>,
+    pub next_retry_at: Option<String>,
+    pub created_at: String,
+    pub completed_at: Option<String>,
+}
