@@ -70,6 +70,10 @@ pub struct RateLimiters {
     pub totp: RateLimiter,
     /// Public checkout API & SSE connects: 120 req / min
     pub checkout: RateLimiter,
+    /// Public checkout ecash token redemption (STARK prove): 10 req / min
+    pub checkout_ecash: RateLimiter,
+    /// Admin heavy ecash wallet operations (consolidate / migrate / receive): 15 req / min
+    pub ecash_admin: RateLimiter,
     /// Merchant API & MCP: 300 req / min
     pub api: RateLimiter,
 }
@@ -80,6 +84,8 @@ impl Default for RateLimiters {
             auth: RateLimiter::per_minute(10),
             totp: RateLimiter::per_minute(15),
             checkout: RateLimiter::per_minute(120),
+            checkout_ecash: RateLimiter::per_minute(10),
+            ecash_admin: RateLimiter::per_minute(15),
             api: RateLimiter::per_minute(300),
         }
     }

@@ -303,6 +303,9 @@ pub struct CreateStoreParams {
     pub underpayment_tolerance_grains: i64,
     pub logo_url: Option<String>,
     pub default_redirect_url: Option<String>,
+    pub default_payment_method: String,
+    pub ecash_enabled: bool,
+    pub onchain_enabled: bool,
 }
 
 /// Atomically verify zero users exist and bootstrap the first global admin, initial store,
@@ -349,8 +352,9 @@ pub async fn bootstrap_initial_admin_and_store(
         "INSERT INTO stores (
             id, name, slug, wallet_mode, low_pool_threshold, default_expiry_secs,
             required_confirmations, underpayment_tolerance_grains, brand_color,
-            logo_url, default_redirect_url, created_at, updated_at
-         ) VALUES (?, ?, ?, 'address_pool', 20, ?, ?, ?, ?, ?, ?, ?, ?)",
+            logo_url, default_redirect_url, default_payment_method, ecash_enabled,
+            onchain_enabled, created_at, updated_at
+         ) VALUES (?, ?, ?, 'address_pool', 20, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&store_id)
     .bind(store_params.name.trim())
@@ -361,6 +365,9 @@ pub async fn bootstrap_initial_admin_and_store(
     .bind(store_params.brand_color.trim())
     .bind(store_params.logo_url.as_deref())
     .bind(store_params.default_redirect_url.as_deref())
+    .bind(&store_params.default_payment_method)
+    .bind(i64::from(store_params.ecash_enabled))
+    .bind(i64::from(store_params.onchain_enabled))
     .bind(&now)
     .bind(&now)
     .execute(&mut *tx)
@@ -401,8 +408,9 @@ pub async fn create_store_with_owner(
         "INSERT INTO stores (
             id, name, slug, wallet_mode, low_pool_threshold, default_expiry_secs,
             required_confirmations, underpayment_tolerance_grains, brand_color,
-            logo_url, default_redirect_url, created_at, updated_at
-         ) VALUES (?, ?, ?, 'address_pool', 20, ?, ?, ?, ?, ?, ?, ?, ?)",
+            logo_url, default_redirect_url, default_payment_method, ecash_enabled,
+            onchain_enabled, created_at, updated_at
+         ) VALUES (?, ?, ?, 'address_pool', 20, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&store_id)
     .bind(params.name.trim())
@@ -413,6 +421,9 @@ pub async fn create_store_with_owner(
     .bind(params.brand_color.trim())
     .bind(params.logo_url.as_deref())
     .bind(params.default_redirect_url.as_deref())
+    .bind(&params.default_payment_method)
+    .bind(i64::from(params.ecash_enabled))
+    .bind(i64::from(params.onchain_enabled))
     .bind(&now)
     .bind(&now)
     .execute(&mut *tx)
@@ -486,6 +497,9 @@ pub struct UpdateStoreParams {
     pub brand_color: Option<String>,
     pub logo_url: Option<Option<String>>,
     pub default_redirect_url: Option<Option<String>>,
+    pub default_payment_method: Option<String>,
+    pub ecash_enabled: Option<bool>,
+    pub onchain_enabled: Option<bool>,
 }
 
 pub async fn update_store(
@@ -525,13 +539,26 @@ pub async fn update_store(
     let default_redirect_url = params
         .default_redirect_url
         .unwrap_or(existing.default_redirect_url);
+    let default_payment_method = params
+        .default_payment_method
+        .unwrap_or(existing.default_payment_method);
+    let ecash_enabled = params
+        .ecash_enabled
+        .map(i64::from)
+        .unwrap_or(existing.ecash_enabled);
+    let onchain_enabled = params
+        .onchain_enabled
+        .map(i64::from)
+        .unwrap_or(existing.onchain_enabled);
     let now = now_rfc3339();
 
     let res = sqlx::query(
         "UPDATE stores SET
             name = ?, slug = ?, low_pool_threshold = ?, default_expiry_secs = ?,
             required_confirmations = ?, underpayment_tolerance_grains = ?,
-            brand_color = ?, logo_url = ?, default_redirect_url = ?, updated_at = ?
+            brand_color = ?, logo_url = ?, default_redirect_url = ?,
+            default_payment_method = ?, ecash_enabled = ?, onchain_enabled = ?,
+            updated_at = ?
          WHERE id = ?",
     )
     .bind(&name)
@@ -543,6 +570,9 @@ pub async fn update_store(
     .bind(&brand_color)
     .bind(logo_url.as_deref())
     .bind(default_redirect_url.as_deref())
+    .bind(&default_payment_method)
+    .bind(ecash_enabled)
+    .bind(onchain_enabled)
     .bind(&now)
     .bind(store_id)
     .execute(pool)
@@ -803,6 +833,62 @@ pub struct NewInvoiceRequest {
     pub metadata_json: String,
     pub redirect_url: Option<String>,
     pub expires_at: String,
+    pub default_payment_method: String,
+    pub ecash_enabled: bool,
+    pub onchain_enabled: bool,
+}
+
+/// Insert an ecash-only invoice with NULL on-chain payment address fields.
+pub async fn create_ecash_only_invoice_atomic(
+    pool: &SqlitePool,
+    req: NewInvoiceRequest,
+) -> AppResult<InvoiceRow> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let now = now_rfc3339();
+
+    let _store = sqlx::query_as::<_, StoreRow>("SELECT * FROM stores WHERE id = ?")
+        .bind(&req.store_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::not_found("STORE_NOT_FOUND", "Store not found"))?;
+
+    sqlx::query(
+        "INSERT INTO invoices (
+            id, store_id, order_id, description, amount_grains, received_grains,
+            confirmed_grains, payment_address, payment_addr_hash, payment_addr_version,
+            payment_uri, required_confirmations, status, status_reason,
+            double_spend_detected, metadata_json, redirect_url, expires_at,
+            paid_at, settled_at, default_payment_method, ecash_enabled,
+            onchain_enabled, paid_method, created_at, updated_at
+         ) VALUES (
+            ?, ?, ?, ?, ?, 0, 0, NULL, NULL, NULL, NULL, ?, 'new', NULL, 0, ?, ?, ?,
+            NULL, NULL, ?, ?, ?, NULL, ?, ?
+         )",
+    )
+    .bind(&req.id)
+    .bind(&req.store_id)
+    .bind(req.order_id.as_deref())
+    .bind(req.description.as_deref())
+    .bind(req.amount_grains as i64)
+    .bind(req.required_confirmations)
+    .bind(&req.metadata_json)
+    .bind(req.redirect_url.as_deref())
+    .bind(&req.expires_at)
+    .bind(&req.default_payment_method)
+    .bind(i64::from(req.ecash_enabled))
+    .bind(i64::from(req.onchain_enabled))
+    .bind(&now)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+
+    let row = sqlx::query_as::<_, InvoiceRow>("SELECT * FROM invoices WHERE id = ?")
+        .bind(&req.id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(row)
 }
 
 /// Atomically allocate an address (from pool or static_address with conflict detection)
@@ -886,7 +972,7 @@ pub async fn create_invoice_atomic(
         WalletMode::HotWallet => {
             return Err(AppError::bad_request(
                 "HOT_WALLET_NOT_INITIALIZED",
-                "Hot wallet invoice allocation is scheduled for Phase B (core-wallet-2fa)",
+                "Hot wallet invoices must be allocated through the hot wallet service",
             ));
         }
     };
@@ -899,9 +985,11 @@ pub async fn create_invoice_atomic(
             confirmed_grains, payment_address, payment_addr_hash, payment_addr_version,
             payment_uri, required_confirmations, status, status_reason,
             double_spend_detected, metadata_json, redirect_url, expires_at,
-            paid_at, settled_at, created_at, updated_at
+            paid_at, settled_at, default_payment_method, ecash_enabled,
+            onchain_enabled, paid_method, created_at, updated_at
          ) VALUES (
-            ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, 'new', NULL, 0, ?, ?, ?, NULL, NULL, ?, ?
+            ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, 'new', NULL, 0, ?, ?, ?,
+            NULL, NULL, ?, ?, ?, NULL, ?, ?
          )",
     )
     .bind(&req.id)
@@ -917,6 +1005,9 @@ pub async fn create_invoice_atomic(
     .bind(&req.metadata_json)
     .bind(req.redirect_url.as_deref())
     .bind(&req.expires_at)
+    .bind(&req.default_payment_method)
+    .bind(i64::from(req.ecash_enabled))
+    .bind(i64::from(req.onchain_enabled))
     .bind(&now)
     .bind(&now)
     .execute(&mut *tx)
@@ -1021,15 +1112,18 @@ pub struct InvoiceStateUpdate<'a> {
     pub double_spend_detected: bool,
     pub paid_at: Option<&'a str>,
     pub settled_at: Option<&'a str>,
+    pub paid_method: Option<&'a str>,
 }
 
+/// Update non-settled invoice state atomically. Returns `Ok(None)` if the invoice
+/// was concurrently settled (preventing watcher/invalidation TOCTOU clobbering).
 pub async fn update_invoice_state(
     pool: &SqlitePool,
     invoice_id: &str,
     upd: InvoiceStateUpdate<'_>,
-) -> AppResult<InvoiceRow> {
+) -> AppResult<Option<InvoiceRow>> {
     let now = now_rfc3339();
-    sqlx::query(
+    let res = sqlx::query(
         "UPDATE invoices SET
             received_grains = ?,
             confirmed_grains = ?,
@@ -1038,8 +1132,9 @@ pub async fn update_invoice_state(
             double_spend_detected = ?,
             paid_at = ?,
             settled_at = ?,
+            paid_method = COALESCE(?, paid_method),
             updated_at = ?
-         WHERE id = ?",
+         WHERE id = ? AND status != 'settled'",
     )
     .bind(upd.received_grains)
     .bind(upd.confirmed_grains)
@@ -1048,14 +1143,20 @@ pub async fn update_invoice_state(
     .bind(i64::from(upd.double_spend_detected))
     .bind(upd.paid_at)
     .bind(upd.settled_at)
+    .bind(upd.paid_method)
     .bind(&now)
     .bind(invoice_id)
     .execute(pool)
     .await?;
 
-    get_invoice_by_id(pool, invoice_id)
+    if res.rows_affected() == 0 {
+        return Ok(None);
+    }
+
+    let row = get_invoice_by_id(pool, invoice_id)
         .await?
-        .ok_or_else(|| AppError::not_found("INVOICE_NOT_FOUND", "Invoice not found"))
+        .ok_or_else(|| AppError::not_found("INVOICE_NOT_FOUND", "Invoice not found"))?;
+    Ok(Some(row))
 }
 
 pub async fn list_invoice_payments(
@@ -1160,6 +1261,10 @@ pub async fn delete_invoice_payment(
 #[derive(Debug, Default)]
 pub struct InvoiceStatsAgg {
     pub total_settled_grains: i64,
+    pub settled_ecash_grains: i64,
+    pub settled_onchain_grains: i64,
+    pub settled_ecash_count: i64,
+    pub settled_onchain_count: i64,
     pub count_new: i64,
     pub count_processing: i64,
     pub count_settled: i64,
@@ -1193,6 +1298,28 @@ pub async fn get_store_invoice_stats(
             _ => {}
         }
     }
+
+    let method_rows: Vec<(Option<String>, i64, i64)> = sqlx::query_as(
+        "SELECT paid_method, COUNT(*), COALESCE(SUM(received_grains), 0)
+         FROM invoices WHERE store_id = ? AND status = 'settled' GROUP BY paid_method",
+    )
+    .bind(store_id)
+    .fetch_all(pool)
+    .await?;
+
+    for (method, count, sum_received) in method_rows {
+        match method.as_deref() {
+            Some("ecash") => {
+                stats.settled_ecash_count += count;
+                stats.settled_ecash_grains += sum_received;
+            }
+            _ => {
+                stats.settled_onchain_count += count;
+                stats.settled_onchain_grains += sum_received;
+            }
+        }
+    }
+
     Ok(stats)
 }
 
@@ -2266,9 +2393,11 @@ pub async fn create_hot_wallet_invoice_atomic(
             confirmed_grains, payment_address, payment_addr_hash, payment_addr_version,
             payment_uri, required_confirmations, status, status_reason,
             double_spend_detected, metadata_json, redirect_url, expires_at,
-            paid_at, settled_at, created_at, updated_at
+            paid_at, settled_at, default_payment_method, ecash_enabled,
+            onchain_enabled, paid_method, created_at, updated_at
          ) VALUES (
-            ?, ?, ?, ?, ?, 0, 0, ?, ?, 1, ?, ?, 'new', NULL, 0, ?, ?, ?, NULL, NULL, ?, ?
+            ?, ?, ?, ?, ?, 0, 0, ?, ?, 1, ?, ?, 'new', NULL, 0, ?, ?, ?,
+            NULL, NULL, ?, ?, ?, NULL, ?, ?
          )",
     )
     .bind(&req.id)
@@ -2283,6 +2412,9 @@ pub async fn create_hot_wallet_invoice_atomic(
     .bind(&req.metadata_json)
     .bind(req.redirect_url.as_deref())
     .bind(&req.expires_at)
+    .bind(&req.default_payment_method)
+    .bind(i64::from(req.ecash_enabled))
+    .bind(i64::from(req.onchain_enabled))
     .bind(&now)
     .bind(&now)
     .execute(&mut *tx)
@@ -2413,6 +2545,662 @@ pub async fn update_wallet_broadcast_status(
         .bind(broadcast_id)
         .execute(pool)
         .await?;
+    Ok(())
+}
+
+// ============================================================================
+// Ecash Mints, Checkout Payments & Transaction Ledger
+// ============================================================================
+
+pub struct UpsertEcashMintParams<'a> {
+    pub store_id: &'a str,
+    pub federation_id: &'a str,
+    pub name: &'a str,
+    pub urls_json: &'a str,
+    pub enabled: bool,
+    pub is_primary: bool,
+    pub network: &'a str,
+    pub status: &'a str,
+    pub swap_fee_grains: i64,
+    pub min_melt_fee_reserve_grains: i64,
+    pub soft_balance_cap_grains: i64,
+    pub reserves_healthy: Option<bool>,
+    pub last_synced_at: Option<&'a str>,
+    pub last_error: Option<&'a str>,
+}
+
+pub async fn list_store_ecash_mints(
+    pool: &SqlitePool,
+    store_id: &str,
+) -> AppResult<Vec<StoreEcashMintRow>> {
+    let rows = sqlx::query_as::<_, StoreEcashMintRow>(
+        "SELECT * FROM store_ecash_mints
+         WHERE store_id = ?
+         ORDER BY is_primary DESC, enabled DESC, created_at ASC",
+    )
+    .bind(store_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn list_enabled_store_ecash_mints(
+    pool: &SqlitePool,
+    store_id: &str,
+) -> AppResult<Vec<StoreEcashMintRow>> {
+    let rows = sqlx::query_as::<_, StoreEcashMintRow>(
+        "SELECT * FROM store_ecash_mints
+         WHERE store_id = ? AND enabled = 1
+         ORDER BY is_primary DESC, created_at ASC",
+    )
+    .bind(store_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn get_store_ecash_mint(
+    pool: &SqlitePool,
+    store_id: &str,
+    federation_id: &str,
+) -> AppResult<Option<StoreEcashMintRow>> {
+    let row = sqlx::query_as::<_, StoreEcashMintRow>(
+        "SELECT * FROM store_ecash_mints WHERE store_id = ? AND federation_id = ?",
+    )
+    .bind(store_id)
+    .bind(federation_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn upsert_store_ecash_mint(
+    pool: &SqlitePool,
+    params: UpsertEcashMintParams<'_>,
+) -> AppResult<StoreEcashMintRow> {
+    let now = now_rfc3339();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+
+    let existing_count: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM store_ecash_mints WHERE store_id = ?")
+            .bind(params.store_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    let make_primary = params.is_primary || existing_count.0 == 0;
+    if make_primary {
+        sqlx::query(
+            "UPDATE store_ecash_mints SET is_primary = 0, updated_at = ? WHERE store_id = ?",
+        )
+        .bind(&now)
+        .bind(params.store_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    sqlx::query(
+        "INSERT INTO store_ecash_mints (
+            store_id, federation_id, name, urls_json, enabled, is_primary,
+            network, status, swap_fee_grains, min_melt_fee_reserve_grains,
+            soft_balance_cap_grains, reserves_healthy, last_synced_at,
+            last_error, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(store_id, federation_id) DO UPDATE SET
+            name = excluded.name,
+            urls_json = excluded.urls_json,
+            enabled = excluded.enabled,
+            is_primary = CASE WHEN excluded.is_primary = 1 THEN 1 ELSE store_ecash_mints.is_primary END,
+            network = excluded.network,
+            status = excluded.status,
+            swap_fee_grains = excluded.swap_fee_grains,
+            min_melt_fee_reserve_grains = excluded.min_melt_fee_reserve_grains,
+            soft_balance_cap_grains = excluded.soft_balance_cap_grains,
+            reserves_healthy = excluded.reserves_healthy,
+            last_synced_at = excluded.last_synced_at,
+            last_error = excluded.last_error,
+            updated_at = excluded.updated_at",
+    )
+    .bind(params.store_id)
+    .bind(params.federation_id)
+    .bind(params.name)
+    .bind(params.urls_json)
+    .bind(i64::from(params.enabled))
+    .bind(i64::from(make_primary))
+    .bind(params.network)
+    .bind(params.status)
+    .bind(params.swap_fee_grains)
+    .bind(params.min_melt_fee_reserve_grains)
+    .bind(params.soft_balance_cap_grains)
+    .bind(params.reserves_healthy.map(i64::from))
+    .bind(params.last_synced_at)
+    .bind(params.last_error)
+    .bind(&now)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+
+    let row = sqlx::query_as::<_, StoreEcashMintRow>(
+        "SELECT * FROM store_ecash_mints WHERE store_id = ? AND federation_id = ?",
+    )
+    .bind(params.store_id)
+    .bind(params.federation_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(row)
+}
+
+pub async fn update_store_ecash_mint(
+    pool: &SqlitePool,
+    store_id: &str,
+    federation_id: &str,
+    name: Option<&str>,
+    enabled: Option<bool>,
+    is_primary: Option<bool>,
+    soft_balance_cap_grains: Option<i64>,
+) -> AppResult<StoreEcashMintRow> {
+    let existing = get_store_ecash_mint(pool, store_id, federation_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("ECASH_MINT_NOT_FOUND", "Ecash mint not found"))?;
+    let now = now_rfc3339();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+
+    if is_primary == Some(true) {
+        sqlx::query(
+            "UPDATE store_ecash_mints SET is_primary = 0, updated_at = ? WHERE store_id = ?",
+        )
+        .bind(&now)
+        .bind(store_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    let new_name = name.map(str::trim).unwrap_or(&existing.name);
+    let new_enabled = enabled.map(i64::from).unwrap_or(existing.enabled);
+    let mut new_primary = is_primary.map(i64::from).unwrap_or(existing.is_primary);
+    let new_cap = soft_balance_cap_grains.unwrap_or(existing.soft_balance_cap_grains);
+
+    // Prevent leaving the store with 0 primary mints when unsetting primary on the sole primary.
+    if is_primary == Some(false) && existing.is_primary != 0 {
+        let promoted = sqlx::query(
+            "UPDATE store_ecash_mints SET is_primary = 1, updated_at = ?
+             WHERE store_id = ? AND federation_id = (
+                SELECT federation_id FROM store_ecash_mints
+                WHERE store_id = ? AND federation_id != ?
+                ORDER BY enabled DESC, created_at ASC
+                LIMIT 1
+             )",
+        )
+        .bind(&now)
+        .bind(store_id)
+        .bind(store_id)
+        .bind(federation_id)
+        .execute(&mut *tx)
+        .await?;
+        if promoted.rows_affected() == 0 {
+            // Sole mint for this store: keep it primary.
+            new_primary = 1;
+        }
+    }
+
+    sqlx::query(
+        "UPDATE store_ecash_mints
+         SET name = ?, enabled = ?, is_primary = ?, soft_balance_cap_grains = ?, updated_at = ?
+         WHERE store_id = ? AND federation_id = ?",
+    )
+    .bind(new_name)
+    .bind(new_enabled)
+    .bind(new_primary)
+    .bind(new_cap)
+    .bind(&now)
+    .bind(store_id)
+    .bind(federation_id)
+    .execute(&mut *tx)
+    .await?;
+
+    let row = sqlx::query_as::<_, StoreEcashMintRow>(
+        "SELECT * FROM store_ecash_mints WHERE store_id = ? AND federation_id = ?",
+    )
+    .bind(store_id)
+    .bind(federation_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(row)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn update_store_ecash_mint_sync(
+    pool: &SqlitePool,
+    store_id: &str,
+    federation_id: &str,
+    status: &str,
+    swap_fee_grains: i64,
+    min_melt_fee_reserve_grains: i64,
+    reserves_healthy: Option<bool>,
+    last_error: Option<&str>,
+) -> AppResult<StoreEcashMintRow> {
+    let now = now_rfc3339();
+    sqlx::query(
+        "UPDATE store_ecash_mints
+         SET status = ?,
+             swap_fee_grains = ?,
+             min_melt_fee_reserve_grains = ?,
+             reserves_healthy = ?,
+             last_synced_at = ?,
+             last_error = ?,
+             updated_at = ?
+         WHERE store_id = ? AND federation_id = ?",
+    )
+    .bind(status)
+    .bind(swap_fee_grains)
+    .bind(min_melt_fee_reserve_grains)
+    .bind(reserves_healthy.map(i64::from))
+    .bind(&now)
+    .bind(last_error)
+    .bind(&now)
+    .bind(store_id)
+    .bind(federation_id)
+    .execute(pool)
+    .await?;
+
+    get_store_ecash_mint(pool, store_id, federation_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("ECASH_MINT_NOT_FOUND", "Ecash mint not found"))
+}
+
+/// Persist `last_error` on a failed mint sync while preserving the previous `last_synced_at`.
+pub async fn record_store_ecash_mint_sync_error(
+    pool: &SqlitePool,
+    store_id: &str,
+    federation_id: &str,
+    last_error: &str,
+) -> AppResult<()> {
+    let now = now_rfc3339();
+    sqlx::query(
+        "UPDATE store_ecash_mints
+         SET last_error = ?, updated_at = ?
+         WHERE store_id = ? AND federation_id = ?",
+    )
+    .bind(last_error)
+    .bind(&now)
+    .bind(store_id)
+    .bind(federation_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Update cached `swap_fee_grains` when a live swap/info check observes a new mint fee.
+pub async fn update_store_ecash_mint_swap_fee(
+    pool: &SqlitePool,
+    store_id: &str,
+    federation_id: &str,
+    swap_fee_grains: i64,
+) -> AppResult<()> {
+    let now = now_rfc3339();
+    sqlx::query(
+        "UPDATE store_ecash_mints
+         SET swap_fee_grains = ?, updated_at = ?
+         WHERE store_id = ? AND federation_id = ?",
+    )
+    .bind(swap_fee_grains)
+    .bind(&now)
+    .bind(store_id)
+    .bind(federation_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn delete_store_ecash_mint(
+    pool: &SqlitePool,
+    store_id: &str,
+    federation_id: &str,
+) -> AppResult<bool> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let res = sqlx::query("DELETE FROM store_ecash_mints WHERE store_id = ? AND federation_id = ?")
+        .bind(store_id)
+        .bind(federation_id)
+        .execute(&mut *tx)
+        .await?;
+
+    if res.rows_affected() > 0 {
+        let has_primary: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM store_ecash_mints WHERE store_id = ? AND is_primary = 1",
+        )
+        .bind(store_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if has_primary.0 == 0 {
+            let now = now_rfc3339();
+            sqlx::query(
+                "UPDATE store_ecash_mints SET is_primary = 1, updated_at = ?
+                 WHERE store_id = ? AND federation_id = (
+                    SELECT federation_id FROM store_ecash_mints
+                    WHERE store_id = ?
+                    ORDER BY enabled DESC, created_at ASC
+                    LIMIT 1
+                 )",
+            )
+            .bind(&now)
+            .bind(store_id)
+            .bind(store_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+
+    tx.commit().await?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn list_invoice_ecash_payments(
+    pool: &SqlitePool,
+    invoice_id: &str,
+) -> AppResult<Vec<InvoiceEcashPaymentRow>> {
+    let rows = sqlx::query_as::<_, InvoiceEcashPaymentRow>(
+        "SELECT * FROM invoice_ecash_payments WHERE invoice_id = ? ORDER BY settled_at ASC",
+    )
+    .bind(invoice_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub struct SettleEcashInvoiceParams<'a> {
+    pub invoice_id: &'a str,
+    pub store_id: &'a str,
+    pub federation_id: &'a str,
+    pub request_id: &'a str,
+    pub out_tree_id: i64,
+    pub leaf_index: i64,
+    pub gross_grains: i64,
+    pub fee_grains: i64,
+    pub net_grains: i64,
+    pub memo: Option<&'a str>,
+}
+
+pub enum SettleEcashOutcome {
+    Settled {
+        invoice: InvoiceRow,
+        payment: InvoiceEcashPaymentRow,
+        tx_row: EcashTransactionRow,
+    },
+    ConflictAfterSwap {
+        invoice: InvoiceRow,
+        tx_row: EcashTransactionRow,
+    },
+}
+
+/// Atomically record a verified ecash checkout swap:
+/// - If the invoice is still `new` (or ticked to `expired` while locked during the swap),
+///   accumulates `received_grains` / `confirmed_grains`, settles the invoice (`paid_method='ecash'`),
+///   inserts `invoice_ecash_payments`, and logs `checkout_receive` in `ecash_transactions`.
+/// - If the invoice was already finalized (`settled`/`processing`/`invalid`) in an extreme race,
+///   UNCONDITIONALLY persists `ecash_transactions` (`kind='checkout_unapplied'`) so redeemed funds
+///   are NEVER unlogged, and returns `SettleEcashOutcome::ConflictAfterSwap`.
+pub async fn settle_invoice_with_ecash_atomic(
+    pool: &SqlitePool,
+    params: SettleEcashInvoiceParams<'_>,
+) -> AppResult<SettleEcashOutcome> {
+    let now = now_rfc3339();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+
+    let inv = sqlx::query_as::<_, InvoiceRow>("SELECT * FROM invoices WHERE id = ?")
+        .bind(params.invoice_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::not_found("INVOICE_NOT_FOUND", "Invoice not found"))?;
+
+    if inv.status != "new" && inv.status != "expired" {
+        // Funds were already irreversibly redeemed on the mint! NEVER roll back the ledger:
+        // persist an auditable `checkout_unapplied` record and return the conflict outcome.
+        let tx_id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO ecash_transactions (
+                id, store_id, invoice_id, federation_id, kind,
+                gross_grains, fee_grains, net_grains, status,
+                request_id, quote_id, l1_txid, memo, destination,
+                created_at, updated_at
+             ) VALUES (?, ?, ?, ?, 'checkout_unapplied', ?, ?, ?, 'completed', ?, NULL, NULL, ?, NULL, ?, ?)",
+        )
+        .bind(&tx_id)
+        .bind(params.store_id)
+        .bind(params.invoice_id)
+        .bind(params.federation_id)
+        .bind(params.gross_grains)
+        .bind(params.fee_grains)
+        .bind(params.net_grains)
+        .bind(params.request_id)
+        .bind(params.memo)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+
+        let tx_row = sqlx::query_as::<_, EcashTransactionRow>(
+            "SELECT * FROM ecash_transactions WHERE id = ?",
+        )
+        .bind(&tx_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        return Ok(SettleEcashOutcome::ConflictAfterSwap {
+            invoice: inv,
+            tx_row,
+        });
+    }
+
+    // Accumulate received/confirmed grains so any prior partial on-chain payment on a dual-rail
+    // invoice is preserved (never clobbered!).
+    let total_received = inv.received_grains.saturating_add(params.gross_grains);
+    let total_confirmed = inv.confirmed_grains.saturating_add(params.gross_grains);
+    let status_reason = if total_received > inv.amount_grains {
+        Some("overpaid")
+    } else {
+        None
+    };
+
+    sqlx::query(
+        "UPDATE invoices
+         SET received_grains = ?,
+             confirmed_grains = ?,
+             status = 'settled',
+             status_reason = ?,
+             paid_at = COALESCE(paid_at, ?),
+             settled_at = ?,
+             paid_method = 'ecash',
+             updated_at = ?
+         WHERE id = ? AND status IN ('new', 'expired')",
+    )
+    .bind(total_received)
+    .bind(total_confirmed)
+    .bind(status_reason)
+    .bind(&now)
+    .bind(&now)
+    .bind(&now)
+    .bind(params.invoice_id)
+    .execute(&mut *tx)
+    .await?;
+
+    let payment_id = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO invoice_ecash_payments (
+            id, invoice_id, store_id, federation_id, request_id,
+            out_tree_id, leaf_index, gross_grains, fee_grains, net_grains, settled_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&payment_id)
+    .bind(params.invoice_id)
+    .bind(params.store_id)
+    .bind(params.federation_id)
+    .bind(params.request_id)
+    .bind(params.out_tree_id)
+    .bind(params.leaf_index)
+    .bind(params.gross_grains)
+    .bind(params.fee_grains)
+    .bind(params.net_grains)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+
+    let tx_id = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO ecash_transactions (
+            id, store_id, invoice_id, federation_id, kind,
+            gross_grains, fee_grains, net_grains, status,
+            request_id, quote_id, l1_txid, memo, destination,
+            created_at, updated_at
+         ) VALUES (?, ?, ?, ?, 'checkout_receive', ?, ?, ?, 'completed', ?, NULL, NULL, ?, NULL, ?, ?)",
+    )
+    .bind(&tx_id)
+    .bind(params.store_id)
+    .bind(params.invoice_id)
+    .bind(params.federation_id)
+    .bind(params.gross_grains)
+    .bind(params.fee_grains)
+    .bind(params.net_grains)
+    .bind(params.request_id)
+    .bind(params.memo)
+    .bind(&now)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+
+    let updated_inv = sqlx::query_as::<_, InvoiceRow>("SELECT * FROM invoices WHERE id = ?")
+        .bind(params.invoice_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let payment_row = sqlx::query_as::<_, InvoiceEcashPaymentRow>(
+        "SELECT * FROM invoice_ecash_payments WHERE id = ?",
+    )
+    .bind(&payment_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let tx_row =
+        sqlx::query_as::<_, EcashTransactionRow>("SELECT * FROM ecash_transactions WHERE id = ?")
+            .bind(&tx_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    tx.commit().await?;
+    Ok(SettleEcashOutcome::Settled {
+        invoice: updated_inv,
+        payment: payment_row,
+        tx_row,
+    })
+}
+
+pub struct NewEcashTransaction<'a> {
+    pub store_id: &'a str,
+    pub invoice_id: Option<&'a str>,
+    pub federation_id: &'a str,
+    pub kind: &'a str,
+    pub gross_grains: i64,
+    pub fee_grains: i64,
+    pub net_grains: i64,
+    pub status: &'a str,
+    pub request_id: Option<&'a str>,
+    pub quote_id: Option<&'a str>,
+    pub l1_txid: Option<&'a str>,
+    pub memo: Option<&'a str>,
+    pub destination: Option<&'a str>,
+}
+
+pub async fn insert_ecash_transaction(
+    pool: &SqlitePool,
+    t: NewEcashTransaction<'_>,
+) -> AppResult<EcashTransactionRow> {
+    let id = Uuid::new_v4().to_string();
+    let now = now_rfc3339();
+    sqlx::query(
+        "INSERT INTO ecash_transactions (
+            id, store_id, invoice_id, federation_id, kind,
+            gross_grains, fee_grains, net_grains, status,
+            request_id, quote_id, l1_txid, memo, destination,
+            created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(t.store_id)
+    .bind(t.invoice_id)
+    .bind(t.federation_id)
+    .bind(t.kind)
+    .bind(t.gross_grains)
+    .bind(t.fee_grains)
+    .bind(t.net_grains)
+    .bind(t.status)
+    .bind(t.request_id)
+    .bind(t.quote_id)
+    .bind(t.l1_txid)
+    .bind(t.memo)
+    .bind(t.destination)
+    .bind(&now)
+    .bind(&now)
+    .execute(pool)
+    .await?;
+
+    let row =
+        sqlx::query_as::<_, EcashTransactionRow>("SELECT * FROM ecash_transactions WHERE id = ?")
+            .bind(&id)
+            .fetch_one(pool)
+            .await?;
+    Ok(row)
+}
+
+pub async fn list_ecash_transactions(
+    pool: &SqlitePool,
+    store_id: &str,
+    limit: i64,
+) -> AppResult<Vec<EcashTransactionRow>> {
+    let rows = sqlx::query_as::<_, EcashTransactionRow>(
+        "SELECT * FROM ecash_transactions
+         WHERE store_id = ?
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?",
+    )
+    .bind(store_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn list_pending_ecash_melts(pool: &SqlitePool) -> AppResult<Vec<EcashTransactionRow>> {
+    let rows = sqlx::query_as::<_, EcashTransactionRow>(
+        "SELECT * FROM ecash_transactions
+         WHERE kind = 'melt'
+           AND quote_id IS NOT NULL
+           AND status IN ('pending', 'awaiting_refill', 'broadcast')
+         ORDER BY created_at ASC",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn update_ecash_transaction_status(
+    pool: &SqlitePool,
+    tx_id: &str,
+    status: &str,
+    l1_txid: Option<&str>,
+) -> AppResult<()> {
+    let now = now_rfc3339();
+    sqlx::query(
+        "UPDATE ecash_transactions
+         SET status = ?, l1_txid = COALESCE(?, l1_txid), updated_at = ?
+         WHERE id = ?",
+    )
+    .bind(status)
+    .bind(l1_txid)
+    .bind(&now)
+    .bind(tx_id)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 

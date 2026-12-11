@@ -1,11 +1,60 @@
 export type ScrupleNetwork = 'mainnet' | 'testnet' | 'devnet';
 export type NodeMode = 'embedded' | 'external';
 export type WalletMode = 'address_pool' | 'static_address' | 'hot_wallet';
+export type PaymentMethod = 'ecash' | 'onchain';
+export type MeltSpeed = 'batched' | 'immediate';
 export type InvoiceStatus = 'new' | 'processing' | 'settled' | 'expired' | 'invalid';
 export type GlobalRole = 'admin' | 'user';
 export type StoreRole = 'owner' | 'manager' | 'viewer';
 export type AddressStatus = 'available' | 'assigned' | 'retired';
 export type DeliveryStatus = 'pending' | 'succeeded' | 'failed' | 'dead';
+
+export interface SetupRequest {
+  email: string;
+  name: string;
+  password: string;
+  store_name?: string;
+  ecash_mint_url?: string;
+}
+
+export interface CreateStoreRequest {
+  name: string;
+  slug?: string;
+  brand_color?: string;
+  default_expiry_secs?: number;
+  required_confirmations?: number;
+  underpayment_tolerance_grains?: number;
+  logo_url?: string | null;
+  default_redirect_url?: string | null;
+  default_payment_method?: PaymentMethod;
+  ecash_enabled?: boolean;
+  onchain_enabled?: boolean;
+}
+
+export interface UpdateStoreRequest {
+  name?: string;
+  slug?: string;
+  low_pool_threshold?: number;
+  default_expiry_secs?: number;
+  required_confirmations?: number;
+  underpayment_tolerance_grains?: number;
+  brand_color?: string;
+  logo_url?: string | null;
+  default_redirect_url?: string | null;
+  default_payment_method?: PaymentMethod;
+  ecash_enabled?: boolean;
+  onchain_enabled?: boolean;
+}
+
+export interface CreateInvoiceRequest {
+  amount_xsl: string;
+  order_id?: string;
+  description?: string;
+  expiry_secs?: number;
+  redirect_url?: string;
+  payment_methods?: PaymentMethod[];
+  default_payment_method?: PaymentMethod;
+}
 
 export const ALL_API_SCOPES = [
   { id: 'store:read', label: 'store:read', description: 'Read store metadata, node health, and wallet pool status' },
@@ -54,6 +103,8 @@ export interface AuthSessionResponse {
   user: User;
   csrf_token: string;
   store?: Store;
+  ecash_mnemonic?: string | null;
+  ecash_setup_error?: string | null;
 }
 
 export interface LoginChallengeResponse {
@@ -123,6 +174,13 @@ export interface Store {
   default_redirect_url: string | null;
   available_addresses: number;
   low_pool_warning: boolean;
+  default_payment_method: PaymentMethod;
+  ecash_enabled: boolean;
+  onchain_enabled: boolean;
+  ecash_mint_count: number;
+  ecash_ready: boolean;
+  ecash_balance_grains: number;
+  ecash_balance_xsl: string;
   created_at: string;
   updated_at: string;
 }
@@ -136,6 +194,39 @@ export interface StoreMember {
   created_at: string;
 }
 
+export interface EcashAcceptedMint {
+  federation_id: string;
+  name: string;
+  urls: string[];
+  swap_fee_grains: number;
+}
+
+export interface CheckoutEcashInfo {
+  enabled: boolean;
+  accepted_mints: EcashAcceptedMint[];
+  amount_grains: number;
+  amount_xsl: string;
+  memo: string;
+  cli_command: string;
+  payment_request_uri: string;
+}
+
+export interface EcashCheckoutReceipt {
+  federation_id: string;
+  request_id: string;
+  gross_grains: number;
+  gross_xsl: string;
+  fee_grains: number;
+  net_grains: number;
+  net_xsl: string;
+  settled_at: string;
+}
+
+export interface PayInvoiceWithEcashResponse {
+  invoice: CheckoutInvoice;
+  receipt: EcashCheckoutReceipt;
+}
+
 export interface CheckoutPayment {
   txid: string;
   out_index?: number;
@@ -146,6 +237,9 @@ export interface CheckoutPayment {
   double_spend_detected: boolean;
   first_seen_at?: string;
   confirmed_at?: string | null;
+  payment_method?: PaymentMethod;
+  federation_id?: string | null;
+  fee_grains?: number | null;
 }
 
 export interface CheckoutInvoice {
@@ -163,8 +257,8 @@ export interface CheckoutInvoice {
   confirmed_xsl: string;
   remaining_grains: number;
   remaining_xsl: string;
-  payment_address: string;
-  payment_uri: string;
+  payment_address: string | null;
+  payment_uri: string | null;
   network: ScrupleNetwork | string;
   status: InvoiceStatus;
   status_reason: string | null;
@@ -177,6 +271,11 @@ export interface CheckoutInvoice {
   server_time: string;
   paid_at: string | null;
   settled_at: string | null;
+  default_payment_method: PaymentMethod;
+  ecash_enabled: boolean;
+  onchain_enabled: boolean;
+  paid_method: PaymentMethod | null;
+  ecash: CheckoutEcashInfo | null;
   payments: CheckoutPayment[];
 }
 
@@ -191,15 +290,20 @@ export interface Invoice {
   received_xsl: string;
   confirmed_grains: number;
   confirmed_xsl: string;
-  payment_address: string;
-  payment_addr_version?: number;
-  payment_uri: string;
+  payment_address: string | null;
+  payment_addr_version?: number | null;
+  payment_uri: string | null;
   checkout_url?: string;
   required_confirmations: number;
   confirmations?: number;
   status: InvoiceStatus;
   status_reason: string | null;
   double_spend_detected: boolean;
+  default_payment_method: PaymentMethod;
+  ecash_enabled: boolean;
+  onchain_enabled: boolean;
+  paid_method: PaymentMethod | null;
+  ecash: CheckoutEcashInfo | null;
   metadata?: Record<string, unknown>;
   redirect_url: string | null;
   expires_at: string;
@@ -467,6 +571,16 @@ export interface StoreStats {
   store_id: string;
   total_settled_grains: number;
   total_settled_xsl: string;
+  ecash_balance_grains: number;
+  ecash_balance_xsl: string;
+  ecash_mint_count: number;
+  ecash_ready: boolean;
+  settled_ecash_grains: number;
+  settled_ecash_xsl: string;
+  settled_onchain_grains: number;
+  settled_onchain_xsl: string;
+  settled_ecash_count: number;
+  settled_onchain_count: number;
   counts: {
     new: number;
     processing: number;
@@ -490,4 +604,203 @@ export interface StoreStats {
     dead_deliveries_24h: number;
   };
   recent_invoices: Invoice[];
+}
+
+// Admin Ecash Wallet Types
+export interface EcashMintSummary {
+  federation_id: string;
+  name: string;
+  urls: string[];
+  enabled: boolean;
+  is_primary: boolean;
+  network: string;
+  status: string;
+  balance_grains: number;
+  balance_xsl: string;
+  unspent_note_count: number;
+  max_single_send_grains: number;
+  max_single_send_xsl: string;
+  swap_fee_grains: number;
+  min_melt_fee_reserve_grains: number;
+  soft_balance_cap_grains: number;
+  retired_tree_grains: number;
+  reserves_healthy: boolean | null;
+  last_synced_at: string | null;
+  last_error: string | null;
+}
+
+export interface EcashWalletOverview {
+  initialized: boolean;
+  ecash_enabled: boolean;
+  default_payment_method: PaymentMethod;
+  default_mint_url: string | null;
+  default_mint_urls?: string[];
+  total_balance_grains: number;
+  total_balance_xsl: string;
+  total_unspent_notes: number;
+  mints: EcashMintSummary[];
+  notes_needing_consolidation: number;
+  retired_tree_warning: boolean;
+  can_spend: boolean;
+  totp_enabled: boolean;
+}
+
+export interface EcashInitRequest {
+  mnemonic?: string;
+  totp_code?: string;
+}
+
+export interface EcashInitResponse {
+  initialized: boolean;
+  mnemonic?: string;
+}
+
+export interface EcashAddMintRequest {
+  urls: string[];
+  name?: string;
+  soft_balance_cap_grains?: number;
+  make_primary?: boolean;
+  totp_code?: string;
+}
+
+export interface EcashAddMintResponse {
+  mint: EcashMintSummary;
+  mnemonic?: string;
+}
+
+export interface EcashUpdateMintRequest {
+  name?: string;
+  enabled?: boolean;
+  is_primary?: boolean;
+  soft_balance_cap_grains?: number;
+  totp_code?: string;
+}
+
+export interface EcashMintResponse {
+  mint: EcashMintSummary;
+}
+
+export interface EcashDeleteMintResponse {
+  deleted: boolean;
+}
+
+export interface EcashReceiveRequest {
+  token: string;
+}
+
+export interface EcashReceiveResponse {
+  federation_id: string;
+  gross_grains: number;
+  gross_xsl: string;
+  fee_grains: number;
+  net_grains: number;
+  net_xsl: string;
+  transaction_id: string;
+}
+
+export interface EcashSendRequest {
+  federation_id: string;
+  amount_grains: number;
+  memo?: string;
+  totp_code: string;
+}
+
+export interface EcashSendResponse {
+  token: string;
+  federation_id: string;
+  amount_grains: number;
+  amount_xsl: string;
+  fee_grains: number;
+  change_grains: number;
+  transaction_id: string;
+}
+
+export interface EcashMeltRequest {
+  federation_id: string;
+  address: string;
+  amount_grains: number;
+  speed?: MeltSpeed;
+  totp_code: string;
+}
+
+export interface EcashMeltResponse {
+  quote_id: string;
+  status: string;
+  federation_id: string;
+  amount_grains: number;
+  amount_xsl: string;
+  fee_reserve_grains: number;
+  l1_txid: string | null;
+  transaction_id: string;
+}
+
+export interface EcashMintQuoteRequest {
+  federation_id: string;
+  amount_grains: number;
+}
+
+export interface EcashMintQuoteResponse {
+  quote_id: string;
+  address: string;
+  amount_grains: number;
+  amount_xsl: string;
+  state: string;
+  required_confirmations: number;
+  expiry_unix: number;
+}
+
+export interface EcashMintClaimRequest {
+  federation_id: string;
+  quote_id: string;
+}
+
+export interface EcashMintClaimResponse {
+  federation_id: string;
+  quote_id: string;
+  state: string;
+  minted_grains: number;
+  minted_xsl: string;
+  transaction_id: string | null;
+}
+
+export interface EcashConsolidateResponse {
+  federation_id: string;
+  inputs_merged: number;
+  fee_grains: number;
+  output_grains: number;
+  output_xsl: string;
+  transaction_id: string;
+}
+
+export interface EcashMigrateResponse {
+  federation_id: string;
+  migrated_notes: number;
+  migrated_grains: number;
+  migrated_xsl: string;
+  transaction_id: string | null;
+}
+
+export interface EcashTransactionResponse {
+  id: string;
+  store_id: string;
+  invoice_id: string | null;
+  federation_id: string;
+  kind: string;
+  gross_grains: number;
+  gross_xsl: string;
+  fee_grains: number;
+  net_grains: number;
+  net_xsl: string;
+  status: string;
+  request_id: string | null;
+  quote_id: string | null;
+  l1_txid: string | null;
+  memo: string | null;
+  destination: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EcashTransactionsListResponse {
+  transactions: EcashTransactionResponse[];
 }

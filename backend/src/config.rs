@@ -19,7 +19,9 @@ pub struct AppConfig {
     pub master_key: [u8; 32],
     pub secure_cookies: bool,
     pub allow_local_webhooks: bool,
+    pub allow_local_mints: bool,
     pub default_node: NodeConnectionConfig,
+    pub default_mint_urls: Vec<String>,
     pub poll_interval_ms: u64,
     pub webhook_poll_interval_ms: u64,
 }
@@ -35,7 +37,9 @@ impl fmt::Debug for AppConfig {
             .field("master_key", &"[REDACTED]")
             .field("secure_cookies", &self.secure_cookies)
             .field("allow_local_webhooks", &self.allow_local_webhooks)
+            .field("allow_local_mints", &self.allow_local_mints)
             .field("default_node", &self.default_node)
+            .field("default_mint_urls", &self.default_mint_urls)
             .field("poll_interval_ms", &self.poll_interval_ms)
             .field("webhook_poll_interval_ms", &self.webhook_poll_interval_ms)
             .finish()
@@ -99,6 +103,11 @@ impl AppConfig {
             .parse::<ScrupleNetwork>()
             .unwrap_or(ScrupleNetwork::Mainnet);
 
+        let allow_local_mints = parse_allow_local_mints(
+            std::env::var("SCRUPLE_MINT_ALLOW_LOCAL").ok().as_deref(),
+            network,
+        );
+
         let rpc_url = std::env::var("SCRUPLE_RPC_URL").unwrap_or_else(|_| {
             let port = network.default_rpc_port();
             format!("http://127.0.0.1:{port}")
@@ -112,6 +121,8 @@ impl AppConfig {
         let rpc_token = std::env::var("SCRUPLE_RPC_TOKEN")
             .ok()
             .filter(|s| !s.trim().is_empty());
+
+        let default_mint_urls = parse_mint_urls_env();
 
         let poll_interval_ms = std::env::var("SCRUPLEPAY_POLL_INTERVAL_MS")
             .ok()
@@ -132,6 +143,7 @@ impl AppConfig {
             master_key,
             secure_cookies,
             allow_local_webhooks,
+            allow_local_mints,
             default_node: NodeConnectionConfig {
                 mode: node_mode,
                 rpc_url,
@@ -139,10 +151,41 @@ impl AppConfig {
                 rpc_token,
                 network,
             },
+            default_mint_urls,
             poll_interval_ms,
             webhook_poll_interval_ms,
         })
     }
+
+    pub fn default_mint_url(&self) -> Option<String> {
+        if self.default_mint_urls.is_empty() {
+            None
+        } else {
+            Some(self.default_mint_urls.join("\n"))
+        }
+    }
+}
+
+fn parse_allow_local_mints(raw: Option<&str>, network: ScrupleNetwork) -> bool {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+        None => network == ScrupleNetwork::Devnet,
+    }
+}
+
+fn parse_mint_urls_env() -> Vec<String> {
+    let mut urls = Vec::new();
+    for var in ["SCRUPLE_MINT_URLS", "SCRUPLE_MINT_URL"] {
+        if let Ok(raw) = std::env::var(var) {
+            for part in raw.split(',') {
+                let trimmed = part.trim().trim_end_matches('/');
+                if !trimmed.is_empty() && !urls.iter().any(|u| u == trimmed) {
+                    urls.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    urls
 }
 
 fn load_or_init_master_key(data_dir: &Path) -> Result<[u8; 32]> {
@@ -213,6 +256,7 @@ mod tests {
             master_key: [0xAB; 32],
             secure_cookies: false,
             allow_local_webhooks: false,
+            allow_local_mints: false,
             default_node: NodeConnectionConfig {
                 mode: NodeMode::External,
                 rpc_url: "http://127.0.0.1:18332".to_string(),
@@ -220,6 +264,7 @@ mod tests {
                 rpc_token: Some("super-secret-rpc-cookie-token".to_string()),
                 network: ScrupleNetwork::Devnet,
             },
+            default_mint_urls: Vec::new(),
             poll_interval_ms: 3000,
             webhook_poll_interval_ms: 2000,
         };
@@ -227,5 +272,28 @@ mod tests {
         assert!(rendered.contains("[REDACTED]"));
         assert!(!rendered.contains("super-secret-rpc-cookie-token"));
         assert!(!rendered.contains("171, 171, 171"));
+    }
+
+    #[test]
+    fn allow_local_mints_treats_empty_as_unset_and_defaults_by_network() {
+        assert!(parse_allow_local_mints(None, ScrupleNetwork::Devnet));
+        assert!(parse_allow_local_mints(Some(""), ScrupleNetwork::Devnet));
+        assert!(parse_allow_local_mints(Some("   "), ScrupleNetwork::Devnet));
+        assert!(!parse_allow_local_mints(
+            Some("false"),
+            ScrupleNetwork::Devnet
+        ));
+        assert!(!parse_allow_local_mints(None, ScrupleNetwork::Testnet));
+        assert!(!parse_allow_local_mints(Some(""), ScrupleNetwork::Testnet));
+        assert!(parse_allow_local_mints(
+            Some("true"),
+            ScrupleNetwork::Testnet
+        ));
+        assert!(!parse_allow_local_mints(None, ScrupleNetwork::Mainnet));
+        assert!(!parse_allow_local_mints(
+            Some("  "),
+            ScrupleNetwork::Mainnet
+        ));
+        assert!(parse_allow_local_mints(Some("1"), ScrupleNetwork::Mainnet));
     }
 }

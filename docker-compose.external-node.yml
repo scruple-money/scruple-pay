@@ -1,11 +1,14 @@
 # Standalone Compose deployment connecting ScruplePay to an external Scruple
-# validating node (with `--txindex` enabled) without running an embedded node.
+# validating node (with `--txindex` enabled) and optional external `scruple-mint`
+# SIP-0002 ecash federation without running an embedded node.
 #
 # Usage:
 #   docker compose -f docker-compose.external-node.yml up -d
 #
-# Configure SCRUPLE_NETWORK, SCRUPLE_RPC_URL, and either SCRUPLE_RPC_TOKEN or
-# a read-only mounted `.cookie` file + SCRUPLE_RPC_COOKIE_PATH in `.env`.
+# Configure SCRUPLE_NETWORK, optional SCRUPLE_MINT_URL / SCRUPLE_MINT_URLS
+# (for ecash, the default payment rail), SCRUPLE_RPC_URL, and either
+# SCRUPLE_RPC_TOKEN or a read-only mounted `.cookie` file +
+# SCRUPLE_RPC_COOKIE_PATH in `.env`.
 
 services:
   scruple-pay:
@@ -36,6 +39,11 @@ services:
       SCRUPLE_RPC_URL: ${SCRUPLE_RPC_URL:-http://host.docker.internal:18332}
       SCRUPLE_RPC_COOKIE_PATH: ${SCRUPLE_RPC_COOKIE_PATH:-}
       SCRUPLE_RPC_TOKEN: ${SCRUPLE_RPC_TOKEN:-}
+      # Optional SIP-0002 `scruple-mint` default guardian URL(s) for ecash (default payment rail).
+      # For a `scruple-mint` running on the Docker host, use http://host.docker.internal:<port>.
+      SCRUPLE_MINT_URL: ${SCRUPLE_MINT_URL:-}
+      SCRUPLE_MINT_URLS: ${SCRUPLE_MINT_URLS:-}
+      SCRUPLE_MINT_ALLOW_LOCAL: ${SCRUPLE_MINT_ALLOW_LOCAL:-}
       RUST_LOG: ${RUST_LOG:-scruplepay=info,tower_http=info}
     ports:
       - "${SCRUPLEPAY_BIND_HOST:-0.0.0.0}:${SCRUPLEPAY_BIND_PORT:-8080}:8080"

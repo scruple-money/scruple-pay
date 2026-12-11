@@ -1,3 +1,58 @@
 [workspace]
 members = ["backend"]
 resolver = "2"
+
+# Optimize Winterfell FRI STARK proving, Argon2id, ML-DSA-65, & BLAKE3 in dev/test builds.
+[profile.dev.package.winterfell]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.winter-prover]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.winter-verifier]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.winter-air]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.winter-math]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.winter-fri]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.winter-crypto]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.winter-utils]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.scruple-cash-zk]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.scruple-cash-core]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.blake3]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.argon2]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+[profile.dev.package.fips204]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+

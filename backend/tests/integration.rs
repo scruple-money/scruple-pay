@@ -227,6 +227,7 @@ impl TestHarness {
             master_key: [0x5Au8; 32],
             secure_cookies: false,
             allow_local_webhooks,
+            allow_local_mints: true,
             default_node: NodeConnectionConfig {
                 mode: NodeMode::Embedded,
                 rpc_url: "http://127.0.0.1:18332".to_string(),
@@ -234,6 +235,7 @@ impl TestHarness {
                 rpc_token: None,
                 network: ScrupleNetwork::Devnet,
             },
+            default_mint_urls: Vec::new(),
             poll_interval_ms: 1000,
             webhook_poll_interval_ms: 1000,
         });
@@ -257,6 +259,8 @@ impl TestHarness {
             self.state.event_bus.clone(),
             self.state.webhooks.clone(),
         )
+        .with_ecash(self.state.ecash.clone())
+        .with_invoice_locks(self.state.invoice_locks.clone())
     }
 
     async fn send(&self, req: Request<Body>) -> (StatusCode, HeaderMap, Value) {
@@ -2889,4 +2893,1395 @@ async fn test_hot_wallet_lifecycle_hd_invoices_2fa_enforced_send_and_import() {
     assert_eq!(w2["wallet_mode"], "hot_wallet");
     assert_eq!(w2["hot_wallet_initialized"], true);
     assert_eq!(w2["hot_wallet_next_receive_index"], 4);
+}
+
+// ============================================================================
+// Live In-Process SIP-0002 Federation E2E Ecash Integration Tests
+// ============================================================================
+
+struct LiveTestFederation {
+    base_url: String,
+    federation_id_hex: String,
+    engine: Arc<
+        scruple_mint_fed::FederationEngine<
+            scruple_mint_fed::MockScrupleL1Rpc,
+            scruple_mint_fed::ScrupleCashZkVerifier,
+        >,
+    >,
+    rpc: scruple_mint_fed::MockScrupleL1Rpc,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+}
+
+async fn spawn_live_test_federation(seed_salt: u8) -> LiveTestFederation {
+    use scruple_cash_core::{derive_multisig_pubkey, GuardianDescriptor, Network};
+    use scruple_mint_api::{
+        build_router as build_mint_router, serve_listener, ApiConfig, ApiState, RateLimitConfig,
+    };
+    use scruple_mint_fed::{
+        FedStorage, FederationConfig, FederationEngine, GuardianBftKeypair, GuardianQuorum,
+        MockScrupleL1Rpc, Output, ScrupleCashZkVerifier, VaultKeyManager, VaultTier,
+        COLD_VAULT_ACCOUNT, HOT_POOL_ACCOUNT,
+    };
+
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let network = Network::Devnet;
+
+    let mut cold_seeds = Vec::new();
+    let mut hot_seeds = Vec::new();
+    let mut descriptors = Vec::new();
+    let mut signers = Vec::new();
+
+    for i in 0u8..4 {
+        let bft = GuardianBftKeypair::from_seed(i, &[seed_salt.wrapping_add(i + 1); 32]);
+        let cold_seed = [seed_salt.wrapping_add(i + 30); 64];
+        let hot_seed = [seed_salt.wrapping_add(i + 60); 64];
+        let cold_pk = derive_multisig_pubkey(&cold_seed, COLD_VAULT_ACCOUNT, 0);
+        let hot_pk = derive_multisig_pubkey(&hot_seed, HOT_POOL_ACCOUNT, 0);
+        descriptors.push(GuardianDescriptor {
+            guardian_id: i,
+            name: format!("g{i}"),
+            url: base_url.clone(),
+            mldsa65_pk: bft.public_key.to_vec(),
+            cold_master_pk: cold_pk,
+            hot_master_pk: hot_pk,
+        });
+        signers.push(bft);
+        cold_seeds.push(cold_seed);
+        hot_seeds.push(hot_seed);
+    }
+
+    let quorum = GuardianQuorum::new(3, &descriptors, signers).unwrap();
+    let mut vault_keys =
+        VaultKeyManager::from_seeds_for_setup(network, 3, &cold_seeds, hot_seeds, 16).unwrap();
+    let hot0 = vault_keys
+        .derive_address(VaultTier::HotPayoutPool, 0)
+        .unwrap();
+
+    let mut cfg = FederationConfig::default_for_network(network, 3, descriptors, 1_800_000_000);
+    cfg.fees.swap_fee_grains = 1;
+    cfg.fees.min_melt_fee_reserve_grains = 5_000;
+
+    let rpc = MockScrupleL1Rpc::new(network);
+    rpc.credit_confirmed_outputs(vec![Output::new_v2(hot0.addr_hash, 5_000_000)]);
+    rpc.mine_empty_blocks(3);
+
+    let storage = FedStorage::in_memory().unwrap();
+    let engine = Arc::new(
+        FederationEngine::new(
+            cfg,
+            quorum,
+            vault_keys,
+            storage,
+            rpc.clone(),
+            ScrupleCashZkVerifier,
+        )
+        .unwrap(),
+    );
+    engine.tick_l1_sync().unwrap();
+
+    let federation_id_hex = hex::encode(engine.federation_id());
+    let state = ApiState::new(
+        Arc::clone(&engine),
+        ApiConfig {
+            rate_limit: RateLimitConfig::permissive(),
+            ..ApiConfig::default()
+        },
+    );
+    let router = build_mint_router(state);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        let _ = serve_listener(listener, router, shutdown_rx).await;
+    });
+
+    LiveTestFederation {
+        base_url,
+        federation_id_hex,
+        engine,
+        rpc,
+        shutdown_tx,
+    }
+}
+
+async fn fund_customer_wallet(
+    fed: &LiveTestFederation,
+    wallet: &mut scruple_cash_wallet::Wallet,
+    amount_grains: u64,
+) {
+    use scruple_cash_core::{parse_bech32m_for_network, MintQuoteState};
+    use scruple_mint_fed::Output;
+
+    let fed_id = fed.engine.federation_id();
+    let quote = wallet.mint_quote(&fed_id, amount_grains).await.unwrap();
+    assert_eq!(quote.state, MintQuoteState::Unpaid);
+
+    let (_ver, dep_hash) = parse_bech32m_for_network(&quote.address, fed.engine.network()).unwrap();
+    fed.rpc
+        .credit_confirmed_outputs(vec![Output::new_v2(dep_hash, amount_grains)]);
+    fed.rpc.mine_empty_blocks(3);
+    fed.engine.tick_l1_sync().unwrap();
+
+    let (note, _resp) = wallet.mint(&fed_id, &quote.quote_id).await.unwrap();
+    assert_eq!(note.amount, amount_grains);
+}
+
+#[tokio::test]
+async fn test_ecash_live_federation_e2e_checkout_security_2fa_consolidate_and_melt() {
+    use scruple_cash_core::{
+        CompactNote, Network, TokenV1, SUITE_PQ_STARK_BLAKE3, TOKEN_VERSION_V1,
+    };
+    use scruple_cash_wallet::Wallet;
+    use scruple_mint_fed::ScrupleL1Rpc;
+
+    let trusted_fed = spawn_live_test_federation(11).await;
+    let rogue_fed = spawn_live_test_federation(77).await;
+
+    // Spin up a local webhook receiver to verify signed `invoice.settled` webhook delivery!
+    type WebhookLog = Arc<Mutex<Vec<(String, String, String, String)>>>;
+    let received_webhooks: WebhookLog = Arc::new(Mutex::new(Vec::new()));
+    let wh_store = received_webhooks.clone();
+    let wh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let wh_addr = wh_listener.local_addr().unwrap();
+    let wh_router = Router::new().route(
+        "/hook",
+        post(move |headers: HeaderMap, body: String| {
+            let wh_store = wh_store.clone();
+            async move {
+                let evt = headers
+                    .get("x-scruplepay-event")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let ts = headers
+                    .get("x-scruplepay-timestamp")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let sig = headers
+                    .get("x-scruplepay-sig")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                wh_store.lock().unwrap().push((evt, ts, sig, body));
+                StatusCode::OK
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(wh_listener, wh_router).await;
+    });
+
+    let h = TestHarness::new(true).await;
+    let (cookie, csrf, store_id) = h.bootstrap_admin().await;
+
+    // 1. Verify store defaults to ecash (`default_payment_method == "ecash"`), not ready until mint joined.
+    let (status, _, store_info) = h
+        .send(
+            Request::builder()
+                .uri(format!("/api/admin/stores/{store_id}"))
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(store_info["default_payment_method"], "ecash");
+    assert_eq!(store_info["ecash_enabled"], true);
+    assert_eq!(store_info["onchain_enabled"], true);
+    assert_eq!(store_info["ecash_mint_count"], 0);
+    assert_eq!(store_info["ecash_ready"], false);
+
+    // Register webhook for `invoice.settled`.
+    let (status, _, wh_resp) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/stores/{store_id}/webhooks"))
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "url": format!("http://{wh_addr}/hook"),
+                        "events": ["invoice.settled"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "webhook create failed: {wh_resp}"
+    );
+    let wh_secret = wh_resp["secret"].as_str().unwrap().to_string();
+
+    // 2. Join the real in-process 3-of-4 BFT ML-DSA-65 federation!
+    let (status, _, added_mint) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/stores/{store_id}/ecash/mints"))
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "urls": [&trusted_fed.base_url],
+                        "name": "Devnet Mint",
+                        "make_primary": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "mint join failed: {added_mint}"
+    );
+    assert_eq!(
+        added_mint["mint"]["federation_id"],
+        trusted_fed.federation_id_hex
+    );
+    assert_eq!(added_mint["mint"]["enabled"], true);
+    assert_eq!(added_mint["mint"]["is_primary"], true);
+    assert_eq!(added_mint["mint"]["reserves_healthy"], true);
+    assert!(
+        added_mint["mnemonic"]
+            .as_str()
+            .unwrap()
+            .split_whitespace()
+            .count()
+            == 24
+    );
+
+    // Confirm store is now `ecash_ready == true` without ANY on-chain wallet configured!
+    let (status, _, store_ready) = h
+        .send(
+            Request::builder()
+                .uri(format!("/api/admin/stores/{store_id}"))
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(store_ready["ecash_ready"], true);
+    assert_eq!(store_ready["ecash_mint_count"], 1);
+
+    // 3. Create ecash-only micro-invoice (250 grains < 5,000 L1 dust floor, NO on-chain pool configured!).
+    let (status, _, micro_inv) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/stores/{store_id}/invoices"))
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "amount_grains": 250, "description": "Micro ecash tip" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "micro invoice failed: {micro_inv}"
+    );
+    assert!(micro_inv["payment_address"].is_null());
+    assert!(micro_inv["payment_uri"].is_null());
+    assert_eq!(micro_inv["default_payment_method"], "ecash");
+    assert_eq!(micro_inv["ecash_enabled"], true);
+    assert_eq!(micro_inv["onchain_enabled"], false);
+    assert_eq!(
+        micro_inv["ecash"]["accepted_mints"][0]["federation_id"],
+        trusted_fed.federation_id_hex
+    );
+
+    // 4. Create an ecash-only invoice for 50,000 grains (still no on-chain address pool).
+    let (status, _, inv1) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/stores/{store_id}/invoices"))
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "amount_grains": 50_000, "order_id": "ORD-ECASH-1" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let inv1_id = inv1["id"].as_str().unwrap().to_string();
+    assert!(inv1["payment_address"].is_null());
+
+    // 5. Import 1 watch-only address and create a dual-rail invoice -> defaults to ecash with BOTH rails enabled!
+    let (pool_addr, _) = devnet_addr(0x31, ADDR_VERSION_V1);
+    let (status, _, _) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/stores/{store_id}/wallet/addresses"))
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "addresses": [&pool_addr], "skip_seen_check": true }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, dual_inv) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/stores/{store_id}/invoices"))
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "amount_grains": 20_000, "order_id": "ORD-DUAL-1" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let dual_inv_id = dual_inv["id"].as_str().unwrap().to_string();
+    assert_eq!(dual_inv["payment_address"], pool_addr);
+    assert_eq!(dual_inv["default_payment_method"], "ecash");
+    assert_eq!(dual_inv["ecash_enabled"], true);
+    assert_eq!(dual_inv["onchain_enabled"], true);
+
+    // 6. Fund Alice's real `scruple-cash-wallet` on both the trusted federation and the rogue federation!
+    let alice_dir = tempfile::tempdir().unwrap();
+    let (mut alice, _) =
+        Wallet::init(alice_dir.path(), Network::Devnet, None, Some(10_000_000)).unwrap();
+    alice
+        .join_federation(
+            std::slice::from_ref(&trusted_fed.base_url),
+            Some(10_000_000),
+        )
+        .await
+        .unwrap();
+    alice
+        .join_federation(std::slice::from_ref(&rogue_fed.base_url), Some(10_000_000))
+        .await
+        .unwrap();
+    fund_customer_wallet(&trusted_fed, &mut alice, 200_000).await;
+    fund_customer_wallet(&rogue_fed, &mut alice, 100_000).await;
+
+    let trusted_fed_id = trusted_fed.engine.federation_id();
+    let rogue_fed_id = rogue_fed.engine.federation_id();
+
+    // 7. SECURITY: Rogue / untrusted mint token MUST be rejected with ECASH_UNTRUSTED_MINT (no auto-join!).
+    let rogue_tok = alice.send(&rogue_fed_id, 50_000, "rogue").await.unwrap();
+    let (status, _, err_rogue) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/checkout/{inv1_id}/ecash"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "token": rogue_tok.token }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err_rogue["error"]["code"], "ECASH_UNTRUSTED_MINT");
+
+    // 8. SECURITY: Locked token MUST be rejected with ECASH_LOCKED_TOKEN_UNSUPPORTED.
+    let locked_tok = TokenV1 {
+        version: TOKEN_VERSION_V1,
+        suite_id: SUITE_PQ_STARK_BLAKE3,
+        fed_id: trusted_fed_id,
+        gateway_url: trusted_fed.base_url.clone(),
+        memo: String::new(),
+        notes: vec![CompactNote {
+            tree_id: 0,
+            leaf_index: 0,
+            amount: 50_000,
+            secret: [0x99; 32],
+            lock_desc: Some(vec![0x01, 0x02]),
+        }],
+    }
+    .encode_string()
+    .unwrap();
+    let (status, _, err_locked) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/checkout/{inv1_id}/ecash"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "token": locked_tok }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        err_locked["error"]["code"],
+        "ECASH_LOCKED_TOKEN_UNSUPPORTED"
+    );
+
+    // 9. SECURITY: Underpayment MUST be rejected BEFORE swapping (proving customer's token stays spendable!).
+    let underpaid_tok = alice.send(&trusted_fed_id, 10_000, "short").await.unwrap();
+    let (status, _, err_short) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/checkout/{inv1_id}/ecash"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "token": &underpaid_tok.token }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err_short["error"]["code"], "ECASH_UNDERPAID");
+
+    // 10. REAL CHECKOUT REDEMPTION -> instant settlement + SSE + signed `invoice.settled` webhook!
+    let mut sse_rx = h.state.event_bus.subscribe();
+    let exact_tok = alice.send(&trusted_fed_id, 50_000, &inv1_id).await.unwrap();
+    let (status, _, pay_resp) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/checkout/{inv1_id}/ecash"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "token": &exact_tok.token }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "checkout ecash pay failed: {pay_resp}"
+    );
+    assert_eq!(pay_resp["invoice"]["status"], "settled");
+    assert_eq!(pay_resp["invoice"]["paid_method"], "ecash");
+    assert_eq!(pay_resp["invoice"]["received_grains"], 50_000);
+    assert_eq!(
+        pay_resp["receipt"]["federation_id"],
+        trusted_fed.federation_id_hex
+    );
+    assert_eq!(pay_resp["receipt"]["gross_grains"], 50_000);
+    assert_eq!(pay_resp["receipt"]["fee_grains"], 1);
+    assert_eq!(pay_resp["receipt"]["net_grains"], 49_999);
+
+    // Verify SSE broadcast fired immediately with settled ecash snapshot!
+    let sse_evt = tokio::time::timeout(std::time::Duration::from_secs(2), sse_rx.recv())
+        .await
+        .expect("expected SSE checkout event")
+        .unwrap();
+    assert_eq!(sse_evt.invoice_id, inv1_id);
+    assert_eq!(sse_evt.snapshot.status, "settled");
+    assert_eq!(sse_evt.snapshot.paid_method.as_deref(), Some("ecash"));
+
+    // Drive webhook delivery & verify HMAC-SHA256 signature on `invoice.settled`!
+    h.state.webhooks.process_due_once().await.unwrap();
+    {
+        let hooks = received_webhooks.lock().unwrap();
+        assert_eq!(hooks.len(), 1);
+        let (evt, ts, sig, body) = &hooks[0];
+        assert_eq!(evt, "invoice.settled");
+        assert!(verify_webhook_signature(
+            &wh_secret,
+            ts.parse::<i64>().unwrap(),
+            body,
+            sig
+        ));
+        let payload: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(payload["data"]["invoice"]["id"], inv1_id);
+        assert_eq!(payload["data"]["invoice"]["paid_method"], "ecash");
+    }
+
+    // 11. SECURITY: Double-spend replay of `exact_tok` on `dual_inv_id` MUST fail with 409 ECASH_TOKEN_ALREADY_SPENT!
+    let (status, _, err_ds) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/checkout/{dual_inv_id}/ecash"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "token": &exact_tok.token }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "double spend should 409: {err_ds}"
+    );
+    assert_eq!(err_ds["error"]["code"], "ECASH_TOKEN_ALREADY_SPENT");
+
+    // 12. Ecash-only invoice expiry in `PaymentWatcher::tick()` (NULL payment_address).
+    let expired_micro_id = micro_inv["id"].as_str().unwrap().to_string();
+    let past = repo::format_rfc3339(Utc::now() - Duration::seconds(120));
+    sqlx::query("UPDATE invoices SET expires_at = ? WHERE id = ?")
+        .bind(&past)
+        .bind(&expired_micro_id)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    h.watcher().tick().await.unwrap();
+    let expired_row = repo::get_invoice_by_id(&h.state.db, &expired_micro_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(expired_row.status, "expired");
+
+    // 13. Admin Receive: redeem the previously underpaid 10,000-grain token (proves underpayment did NOT consume it!).
+    let (status, _, adm_rx) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/stores/{store_id}/ecash/receive"))
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "token": &underpaid_tok.token }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "admin receive failed: {adm_rx}");
+    assert_eq!(adm_rx["gross_grains"], 10_000);
+    assert_eq!(adm_rx["fee_grains"], 1);
+    assert_eq!(adm_rx["net_grains"], 9_999);
+
+    // 14. Accumulate 3 more small notes (total 5 notes -> `notes_needing_consolidation == 1`) & test 4-input consolidation!
+    for idx in 0..3 {
+        let small = alice
+            .send(&trusted_fed_id, 5_000, &format!("small-{idx}"))
+            .await
+            .unwrap();
+        let (status, _, _) = h
+            .send(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/admin/stores/{store_id}/ecash/receive"))
+                    .header(COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "token": small.token }).to_string()))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    let (status, _, ov_before) = h
+        .send(
+            Request::builder()
+                .uri(format!("/api/admin/stores/{store_id}/ecash"))
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ov_before["total_unspent_notes"], 5);
+    assert_eq!(ov_before["notes_needing_consolidation"], 1);
+    // Balance: 49,999 + 9,999 + 3 * 4,999 = 74,995 grains
+    assert_eq!(ov_before["total_balance_grains"], 74_995);
+
+    let (status, _, cons_resp) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/stores/{store_id}/ecash/consolidate"))
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "federation_id": &trusted_fed.federation_id_hex }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "consolidate failed: {cons_resp}");
+    assert_eq!(cons_resp["inputs_merged"], 4);
+    assert_eq!(cons_resp["fee_grains"], 1);
+    // 4 smallest notes: 3 * 4,999 + 9,999 = 24,996 -> output 24,995 grains
+    assert_eq!(cons_resp["output_grains"], 24_995);
+
+    let (_, _, ov_after) = h
+        .send(
+            Request::builder()
+                .uri(format!("/api/admin/stores/{store_id}/ecash"))
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(ov_after["total_unspent_notes"], 2);
+    assert_eq!(ov_after["notes_needing_consolidation"], 0);
+    assert_eq!(ov_after["total_balance_grains"], 74_994);
+
+    // 15. Mint deletion refused while balance > 0!
+    let (status, _, del_err) = h
+        .send(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!(
+                    "/api/admin/stores/{store_id}/ecash/mints/{}",
+                    trusted_fed.federation_id_hex
+                ))
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(del_err["error"]["code"], "ECASH_MINT_HAS_BALANCE");
+
+    // 16. 2FA enforcement on Admin Ecash Send & Melt!
+    // Without 2FA enabled -> 403 TOTP_SETUP_REQUIRED.
+    let (status, _, err_no_2fa) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/stores/{store_id}/ecash/send"))
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "federation_id": &trusted_fed.federation_id_hex,
+                        "amount_grains": 10_000,
+                        "totp_code": "123456"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(err_no_2fa["error"]["code"], "TOTP_SETUP_REQUIRED");
+
+    // Enable TOTP 2FA using step_now - 1 so step_now and step_now + 1 are available immediately!
+    let (status, _, setup2fa) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/account/2fa/setup")
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let secret_bytes = decode_totp_secret(setup2fa["secret_base32"].as_str().unwrap()).unwrap();
+    let step_now = current_time_step();
+    let code_prev = compute_totp_code(&secret_bytes, step_now - 1).unwrap();
+    let code_now = compute_totp_code(&secret_bytes, step_now).unwrap();
+    let code_next = compute_totp_code(&secret_bytes, step_now + 1).unwrap();
+
+    let (status, _, _) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/account/2fa/enable")
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "code": code_prev }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Send 10,000 grains with valid live TOTP (`code_now`) -> succeeds and produces real spendable `scashA...` token!
+    let (status, _, send_resp) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/stores/{store_id}/ecash/send"))
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "federation_id": &trusted_fed.federation_id_hex,
+                        "amount_grains": 10_000,
+                        "memo": "merchant-payout",
+                        "totp_code": &code_now
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "admin ecash send failed: {send_resp}"
+    );
+    let payout_token = send_resp["token"].as_str().unwrap();
+    assert!(payout_token.starts_with("scashA"));
+    assert_eq!(send_resp["amount_grains"], 10_000);
+    // Verify Alice can actually receive the merchant's outgoing token on the live mint!
+    let (alice_rx_note, _) = alice.receive(payout_token).await.unwrap();
+    assert_eq!(alice_rx_note.amount, 9_999);
+
+    // Replaying `code_now` on melt MUST fail with 401 TOTP_INVALID!
+    let (melt_dest_addr, melt_dest_hash_hex) = devnet_addr(0x88, ADDR_VERSION_V1);
+    let (status, _, replay_err) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/stores/{store_id}/ecash/melt"))
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "federation_id": &trusted_fed.federation_id_hex,
+                        "address": &melt_dest_addr,
+                        "amount_grains": 20_000,
+                        "speed": "batched",
+                        "totp_code": &code_now
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(replay_err["error"]["code"], "TOTP_INVALID");
+
+    // 17. Melt 20,000 grains to L1 with fresh `code_next` + drive L1 confirmation + verify watcher polls melt to `confirmed`!
+    let (status, _, melt_resp) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/stores/{store_id}/ecash/melt"))
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "federation_id": &trusted_fed.federation_id_hex,
+                        "address": &melt_dest_addr,
+                        "amount_grains": 20_000,
+                        "speed": "batched",
+                        "totp_code": &code_next
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "admin ecash melt failed: {melt_resp}"
+    );
+    assert_eq!(melt_resp["status"], "pending");
+    let melt_tx_id = melt_resp["transaction_id"].as_str().unwrap().to_string();
+
+    // Broadcast & confirm the batched L1 melt tx on the live federation!
+    let batch_report = trusted_fed.engine.tick_melt_batch().unwrap();
+    assert_eq!(batch_report.melts_broadcast, 1);
+    trusted_fed.rpc.mine_mempool_block();
+    trusted_fed.rpc.mine_empty_blocks(2);
+    let sync_report = trusted_fed.engine.tick_l1_sync().unwrap();
+    assert_eq!(sync_report.batches_confirmed, 1);
+
+    let mut dest_hash_32 = [0u8; 32];
+    dest_hash_32.copy_from_slice(&hex::decode(&melt_dest_hash_hex).unwrap());
+    let l1_utxos = trusted_fed.rpc.utxos(&[dest_hash_32]).unwrap();
+    assert_eq!(l1_utxos.len(), 1);
+    assert_eq!(l1_utxos[0].utxo.output.amount, 20_000);
+
+    // Watcher tick reconciles pending melt -> `confirmed` with non-null `l1_txid`!
+    h.watcher().tick().await.unwrap();
+
+    // 18. Verify full ecash transaction history & StoreStats ecash metrics!
+    let (status, _, tx_list) = h
+        .send(
+            Request::builder()
+                .uri(format!("/api/admin/stores/{store_id}/ecash/transactions"))
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let txs = tx_list["transactions"].as_array().unwrap();
+    assert!(txs
+        .iter()
+        .any(|t| t["kind"] == "checkout_receive" && t["invoice_id"] == inv1_id));
+    assert!(txs.iter().any(|t| t["kind"] == "admin_receive"));
+    assert!(txs.iter().any(|t| t["kind"] == "consolidate"));
+    assert!(txs.iter().any(|t| t["kind"] == "send_token"));
+    let melt_tx = txs.iter().find(|t| t["id"] == melt_tx_id).unwrap();
+    assert_eq!(melt_tx["status"], "confirmed");
+    assert!(melt_tx["l1_txid"].as_str().is_some());
+
+    let (status, _, stats) = h
+        .send(
+            Request::builder()
+                .uri(format!("/api/admin/stores/{store_id}/stats"))
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stats["ecash_ready"], true);
+    assert_eq!(stats["ecash_mint_count"], 1);
+    assert_eq!(stats["settled_ecash_count"], 1);
+    assert_eq!(stats["settled_ecash_grains"], 50_000);
+    assert_eq!(stats["settled_onchain_count"], 0);
+
+    let _ = trusted_fed.shutdown_tx.send(true);
+    let _ = rogue_fed.shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn test_ecash_security_and_correctness_regressions() {
+    use axum::http::header::CACHE_CONTROL;
+    use scruple_cash_core::{CompactNote, TokenV1, SUITE_PQ_STARK_BLAKE3, TOKEN_VERSION_V1};
+    use scruplepay::core::wallet::InvoiceLocks;
+    use scruplepay::ecash::validate_mint_url;
+
+    // 1. InvoiceLocks bounded auto-eviction (no memory leak across arbitrary invoice IDs).
+    {
+        let locks = InvoiceLocks::default();
+        for idx in 0..100 {
+            let guard = locks.lock_invoice(&format!("inv_ephemeral_{idx}")).await;
+            assert_eq!(locks.active_count().await, 1);
+            drop(guard);
+        }
+        assert_eq!(locks.active_count().await, 0);
+    }
+
+    // 2. SSRF regression matrix: host.docker.internal, trailing-dot FQDNs, IPv6 IMDS/link-local.
+    assert!(validate_mint_url(
+        "http://host.docker.internal:8090",
+        ScrupleNetwork::Testnet,
+        false
+    )
+    .is_err());
+    assert!(validate_mint_url(
+        "https://metadata.google.internal./",
+        ScrupleNetwork::Devnet,
+        true
+    )
+    .is_err());
+    assert!(validate_mint_url("https://localhost./", ScrupleNetwork::Mainnet, false).is_err());
+    assert!(validate_mint_url(
+        "https://[::ffff:169.254.169.254]/latest",
+        ScrupleNetwork::Devnet,
+        true
+    )
+    .is_err());
+    assert!(validate_mint_url("https://[fe80::1]/", ScrupleNetwork::Devnet, true).is_err());
+
+    // 3. Initial setup with unreachable mint URL:
+    //    - returns `ecash_setup_error` + `Cache-Control: no-store, private`
+    //    - rolls back empty `wallet.json` so subsequent first join STILL returns 24-word mnemonic!
+    let h = TestHarness::new(true).await;
+    let (status, setup_headers, setup_body) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/setup")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "email": "owner@example.com",
+                        "name": "Owner",
+                        "password": "super-secure-password-123",
+                        "store_name": "Hardened Store",
+                        "ecash_mint_url": "http://127.0.0.1:1"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "setup failed: {setup_body}");
+    assert!(
+        setup_headers
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("no-store"),
+        "setup response must include Cache-Control: no-store"
+    );
+    assert!(
+        setup_body["ecash_mnemonic"].is_null(),
+        "failed setup mint join must not return mnemonic"
+    );
+    assert!(
+        setup_body["ecash_setup_error"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "failed setup mint join must return ecash_setup_error: {setup_body}"
+    );
+
+    let cookie = extract_cookie_pair(&setup_headers).unwrap();
+    let csrf = setup_body["csrf_token"].as_str().unwrap().to_string();
+    let store_id = setup_body["store"]["id"].as_str().unwrap().to_string();
+
+    // Confirm wallet.json was cleanly rolled back!
+    assert!(
+        !h.state.ecash.is_initialized(&store_id).await,
+        "wallet.json must be rolled back after failed first mint join"
+    );
+
+    // Retry with a real live federation -> MUST cleanly return the 24-word mnemonic!
+    let live_fed = spawn_live_test_federation(0x77).await;
+    let (status, add_headers, added) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/stores/{store_id}/ecash/mints"))
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "urls": [&live_fed.base_url],
+                        "name": "Live Devnet Mint",
+                        "make_primary": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "retry add mint failed: {added}"
+    );
+    assert!(
+        add_headers
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("no-store"),
+        "add_ecash_mint must include Cache-Control: no-store"
+    );
+    let recovered_mnemonic = added["mnemonic"]
+        .as_str()
+        .expect("retry after failed first join MUST return 24-word mnemonic");
+    assert_eq!(recovered_mnemonic.split_whitespace().count(), 24);
+
+    // 4. u64 > i64::MAX rejected on PATCH mint cap BEFORE mutating wallet.json!
+    let over_i64: u64 = (i64::MAX as u64) + 1;
+    let (status, _, cap_err) = h
+        .send(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!(
+                    "/api/admin/stores/{store_id}/ecash/mints/{}",
+                    live_fed.federation_id_hex
+                ))
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "soft_balance_cap_grains": over_i64 }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(cap_err["error"]["code"], "AMOUNT_TOO_LARGE");
+
+    // 5. Sole primary mint cannot be unset to 0 primary mints.
+    let (status, _, patch_primary) = h
+        .send(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!(
+                    "/api/admin/stores/{store_id}/ecash/mints/{}",
+                    live_fed.federation_id_hex
+                ))
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "is_primary": false }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(patch_primary["mint"]["is_primary"], true);
+
+    // 6. quote_id path traversal rejected with 400 INVALID_QUOTE_ID.
+    let (status, _, quote_err) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/stores/{store_id}/ecash/mint-claim"))
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "federation_id": &live_fed.federation_id_hex,
+                        "quote_id": "../v1/info"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(quote_err["error"]["code"], "INVALID_QUOTE_ID");
+
+    // 7. Duplicate note in checkout token rejected with 400 ECASH_INVALID_TOKEN + nonexistent
+    //    invoice checkout probe leaks 0 InvoiceLocks entries.
+    let (status, _, inv_resp) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/stores/{store_id}/invoices"))
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "amount_grains": 10_000 }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let inv_id = inv_resp["id"].as_str().unwrap().to_string();
+
+    let (status, _, _) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/checkout/inv_does_not_exist_probe/ecash")
+                .header("x-forwarded-for", "198.51.100.77")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "token": "scashAinvalid" }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(h.state.invoice_locks.active_count().await, 0);
+
+    let dup_note = CompactNote {
+        tree_id: 0,
+        leaf_index: 0,
+        amount: 10_000,
+        secret: [0x55; 32],
+        lock_desc: None,
+    };
+    let dup_token = TokenV1 {
+        version: TOKEN_VERSION_V1,
+        suite_id: SUITE_PQ_STARK_BLAKE3,
+        fed_id: live_fed.engine.federation_id(),
+        gateway_url: live_fed.base_url.clone(),
+        memo: String::new(),
+        notes: vec![dup_note.clone(), dup_note],
+    }
+    .encode_string()
+    .unwrap();
+    let (status, _, dup_err) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/checkout/{inv_id}/ecash"))
+                .header("x-forwarded-for", "198.51.100.78")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "token": dup_token }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(dup_err["error"]["code"], "ECASH_INVALID_TOKEN");
+
+    // 8. Dual-rail partial payment accumulation + ConflictAfterSwap unconditional ledger record.
+    sqlx::query("UPDATE invoices SET received_grains = 2000 WHERE id = ?")
+        .bind(&inv_id)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    let settled_outcome = repo::settle_invoice_with_ecash_atomic(
+        &h.state.db,
+        repo::SettleEcashInvoiceParams {
+            invoice_id: &inv_id,
+            store_id: &store_id,
+            federation_id: &live_fed.federation_id_hex,
+            request_id: "req_acc_1",
+            out_tree_id: 0,
+            leaf_index: 0,
+            gross_grains: 10_000,
+            fee_grains: 1,
+            net_grains: 9_999,
+            memo: None,
+        },
+    )
+    .await
+    .unwrap();
+    match settled_outcome {
+        repo::SettleEcashOutcome::Settled { invoice, .. } => {
+            assert_eq!(invoice.received_grains, 12_000);
+            assert_eq!(invoice.status, "settled");
+            assert_eq!(invoice.status_reason.as_deref(), Some("overpaid"));
+        }
+        _ => panic!("expected Settled"),
+    }
+
+    // Second settle attempt against already-settled invoice MUST persist `checkout_unapplied`!
+    let conflict_outcome = repo::settle_invoice_with_ecash_atomic(
+        &h.state.db,
+        repo::SettleEcashInvoiceParams {
+            invoice_id: &inv_id,
+            store_id: &store_id,
+            federation_id: &live_fed.federation_id_hex,
+            request_id: "req_conflict_2",
+            out_tree_id: 0,
+            leaf_index: 1,
+            gross_grains: 10_000,
+            fee_grains: 1,
+            net_grains: 9_999,
+            memo: None,
+        },
+    )
+    .await
+    .unwrap();
+    match conflict_outcome {
+        repo::SettleEcashOutcome::ConflictAfterSwap { tx_row, .. } => {
+            assert_eq!(tx_row.kind, "checkout_unapplied");
+            assert_eq!(tx_row.gross_grains, 10_000);
+        }
+        _ => panic!("expected ConflictAfterSwap"),
+    }
+
+    // 9. TOTP enforcement when 2FA is enabled on mint add, patch, and delete!
+    let (status, _, setup2fa) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/account/2fa/setup")
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let secret_bytes = decode_totp_secret(setup2fa["secret_base32"].as_str().unwrap()).unwrap();
+    let step_now = current_time_step();
+    let code_prev = compute_totp_code(&secret_bytes, step_now - 1).unwrap();
+    let code_now = compute_totp_code(&secret_bytes, step_now).unwrap();
+    let code_next = compute_totp_code(&secret_bytes, step_now + 1).unwrap();
+
+    let (status, _, _) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/account/2fa/enable")
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "code": code_prev }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // PATCH mint without TOTP -> 400 TOTP_REQUIRED
+    let (status, _, err) = h
+        .send(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!(
+                    "/api/admin/stores/{store_id}/ecash/mints/{}",
+                    live_fed.federation_id_hex
+                ))
+                .header("x-forwarded-for", "198.51.100.81")
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "Renamed Mint" }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "TOTP_REQUIRED");
+
+    // PATCH mint with wrong TOTP -> 401 TOTP_INVALID
+    let (status, _, err) = h
+        .send(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!(
+                    "/api/admin/stores/{store_id}/ecash/mints/{}",
+                    live_fed.federation_id_hex
+                ))
+                .header("x-forwarded-for", "198.51.100.82")
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "name": "Renamed Mint", "totp_code": "000000" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(err["error"]["code"], "TOTP_INVALID");
+
+    // PATCH mint with valid live TOTP -> 200 OK
+    let (status, _, patched) = h
+        .send(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!(
+                    "/api/admin/stores/{store_id}/ecash/mints/{}",
+                    live_fed.federation_id_hex
+                ))
+                .header("x-forwarded-for", "198.51.100.83")
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "name": "Renamed Mint", "totp_code": &code_now }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "patch with TOTP failed: {patched}");
+    assert_eq!(patched["mint"]["name"], "Renamed Mint");
+
+    // POST mint without TOTP -> 400 TOTP_REQUIRED
+    let (status, _, err) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/stores/{store_id}/ecash/mints"))
+                .header("x-forwarded-for", "198.51.100.84")
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "urls": [&live_fed.base_url] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "TOTP_REQUIRED");
+
+    // DELETE mint without X-TOTP-Code -> 400 TOTP_REQUIRED
+    let (status, _, err) = h
+        .send(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!(
+                    "/api/admin/stores/{store_id}/ecash/mints/{}",
+                    live_fed.federation_id_hex
+                ))
+                .header("x-forwarded-for", "198.51.100.85")
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "TOTP_REQUIRED");
+
+    // DELETE mint with valid X-TOTP-Code (`code_next`) -> 200 OK
+    let (status, _, deleted) = h
+        .send(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!(
+                    "/api/admin/stores/{store_id}/ecash/mints/{}",
+                    live_fed.federation_id_hex
+                ))
+                .header("x-forwarded-for", "198.51.100.86")
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header("x-totp-code", &code_next)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "delete with X-TOTP-Code failed: {deleted}"
+    );
+    assert_eq!(deleted["deleted"], true);
+
+    // 10. Sync failure preserves `last_synced_at` while storing `last_error`.
+    // Re-add mint (resetting totp_last_used_step to allow another step in this test window).
+    sqlx::query("UPDATE users SET totp_last_used_step = ?")
+        .bind(step_now - 2)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    let (status, _, readded) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/admin/stores/{store_id}/ecash/mints"))
+                .header("x-forwarded-for", "198.51.100.87")
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "urls": [&live_fed.base_url],
+                        "totp_code": &code_now
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "re-add failed: {readded}");
+    let prev_synced = readded["mint"]["last_synced_at"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Shut down live federation and trigger sync -> MUST fail, preserve `last_synced_at`, and set `last_error`!
+    let _ = live_fed.shutdown_tx.send(true);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let (status, _, _) = h
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/admin/stores/{store_id}/ecash/mints/{}/sync",
+                    live_fed.federation_id_hex
+                ))
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert!(status.is_server_error() || status.is_client_error());
+    let mint_row = repo::get_store_ecash_mint(&h.state.db, &store_id, &live_fed.federation_id_hex)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        mint_row.last_synced_at.as_deref(),
+        Some(prev_synced.as_str())
+    );
+    assert!(mint_row.last_error.is_some());
 }

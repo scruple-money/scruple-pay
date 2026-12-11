@@ -114,6 +114,9 @@ pub struct StoreRow {
     pub brand_color: String,
     pub logo_url: Option<String>,
     pub default_redirect_url: Option<String>,
+    pub default_payment_method: String,
+    pub ecash_enabled: i64,
+    pub onchain_enabled: i64,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -166,10 +169,10 @@ pub struct InvoiceRow {
     pub amount_grains: i64,
     pub received_grains: i64,
     pub confirmed_grains: i64,
-    pub payment_address: String,
-    pub payment_addr_hash: String,
-    pub payment_addr_version: i64,
-    pub payment_uri: String,
+    pub payment_address: Option<String>,
+    pub payment_addr_hash: Option<String>,
+    pub payment_addr_version: Option<i64>,
+    pub payment_uri: Option<String>,
     pub required_confirmations: i64,
     pub status: String,
     pub status_reason: Option<String>,
@@ -179,6 +182,10 @@ pub struct InvoiceRow {
     pub expires_at: String,
     pub paid_at: Option<String>,
     pub settled_at: Option<String>,
+    pub default_payment_method: String,
+    pub ecash_enabled: i64,
+    pub onchain_enabled: i64,
+    pub paid_method: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -359,6 +366,67 @@ pub struct WalletBroadcastRow {
     pub status: String,
     pub initiated_by_user_id: Option<String>,
     pub note: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct StoreEcashMintRow {
+    pub store_id: String,
+    pub federation_id: String,
+    pub name: String,
+    pub urls_json: String,
+    pub enabled: i64,
+    pub is_primary: i64,
+    pub network: String,
+    pub status: String,
+    pub swap_fee_grains: i64,
+    pub min_melt_fee_reserve_grains: i64,
+    pub soft_balance_cap_grains: i64,
+    pub reserves_healthy: Option<i64>,
+    pub last_synced_at: Option<String>,
+    pub last_error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl StoreEcashMintRow {
+    pub fn urls(&self) -> Vec<String> {
+        serde_json::from_str(&self.urls_json).unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct InvoiceEcashPaymentRow {
+    pub id: String,
+    pub invoice_id: String,
+    pub store_id: String,
+    pub federation_id: String,
+    pub request_id: String,
+    pub out_tree_id: i64,
+    pub leaf_index: i64,
+    pub gross_grains: i64,
+    pub fee_grains: i64,
+    pub net_grains: i64,
+    pub settled_at: String,
+}
+
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct EcashTransactionRow {
+    pub id: String,
+    pub store_id: String,
+    pub invoice_id: Option<String>,
+    pub federation_id: String,
+    pub kind: String,
+    pub gross_grains: i64,
+    pub fee_grains: i64,
+    pub net_grains: i64,
+    pub status: String,
+    pub request_id: Option<String>,
+    pub quote_id: Option<String>,
+    pub l1_txid: Option<String>,
+    pub memo: Option<String>,
+    pub destination: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }

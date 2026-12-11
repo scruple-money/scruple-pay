@@ -20,9 +20,11 @@ use crate::core::dto::{
     build_invoice_response, StoreResponse, WebhookDeliveryResponse, WebhookResponse,
     WebhookWithSecretResponse,
 };
-use crate::core::invoice::{create_invoice, CreateInvoiceInput};
+use crate::core::ecash::load_store_ecash_summary;
+use crate::core::invoice::{create_invoice, hydrate_invoice_responses, CreateInvoiceInput};
 use crate::db::repo;
 use crate::error::{AppError, AppResult};
+use crate::types::format_grains_as_xsl;
 use crate::webhooks::signing::validate_webhook_events;
 use crate::webhooks::ssrf::validate_webhook_url_syntax;
 
@@ -229,7 +231,10 @@ async fn tool_get_store_info(state: &AppState, api_key: &AuthenticatedApiKey) ->
         .await?
         .ok_or_else(|| AppError::not_found("STORE_NOT_FOUND", "Store not found"))?;
     let counts = repo::get_address_pool_counts(&state.db, &store.id).await?;
-    serde_json::to_value(StoreResponse::from_row(store, &counts))
+    let network = state.scruple.current_network().await;
+    let ecash_summary =
+        load_store_ecash_summary(&state.db, state.ecash.as_ref(), network, &store.id).await?;
+    serde_json::to_value(StoreResponse::from_row(store, &counts, &ecash_summary))
         .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))
 }
 
@@ -273,7 +278,15 @@ async fn tool_get_invoice(
         .await?
         .ok_or_else(|| AppError::not_found("INVOICE_NOT_FOUND", "Invoice not found"))?;
     let payments = repo::list_invoice_payments(&state.db, &row.id).await?;
-    let resp = build_invoice_response(&row, payments, &state.config.public_url);
+    let ecash_payments = repo::list_invoice_ecash_payments(&state.db, &row.id).await?;
+    let enabled_mints = repo::list_enabled_store_ecash_mints(&state.db, &row.store_id).await?;
+    let resp = build_invoice_response(
+        &row,
+        payments,
+        ecash_payments,
+        &enabled_mints,
+        &state.config.public_url,
+    );
     serde_json::to_value(resp).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))
 }
 
@@ -302,15 +315,13 @@ async fn tool_list_invoices(
         0,
     )
     .await?;
-    let mut items = Vec::with_capacity(rows.len());
-    for row in rows {
-        let payments = repo::list_invoice_payments(&state.db, &row.id).await?;
-        items.push(build_invoice_response(
-            &row,
-            payments,
-            &state.config.public_url,
-        ));
-    }
+    let items = hydrate_invoice_responses(
+        &state.db,
+        &api_key.row.store_id,
+        rows,
+        &state.config.public_url,
+    )
+    .await?;
     Ok(json!({
         "items": items,
         "total": total
@@ -335,6 +346,24 @@ async fn tool_get_node_and_wallet_status(
     };
     let low_pool_warning =
         store.wallet_mode == "address_pool" && counts.available <= store.low_pool_threshold;
+    let network = state.scruple.current_network().await;
+    let ecash_summary =
+        load_store_ecash_summary(&state.db, state.ecash.as_ref(), network, &store.id).await?;
+    let mints = repo::list_store_ecash_mints(&state.db, &store.id).await?;
+    let mint_summaries: Vec<Value> = mints
+        .iter()
+        .map(|m| {
+            json!({
+                "federation_id": m.federation_id,
+                "name": m.name,
+                "enabled": m.enabled != 0,
+                "is_primary": m.is_primary != 0,
+                "status": m.status,
+                "swap_fee_grains": m.swap_fee_grains,
+                "reserves_healthy": m.reserves_healthy.map(|v| v != 0)
+            })
+        })
+        .collect();
     Ok(json!({
         "node": node,
         "wallet": {
@@ -349,6 +378,15 @@ async fn tool_get_node_and_wallet_status(
             "hot_wallet_initialized": hot_wallet.is_some(),
             "hot_wallet_backed_up": hot_wallet.as_ref().map(|w| w.mnemonic_backed_up != 0).unwrap_or(false),
             "hot_wallet_address_count": hot_wallet_address_count
+        },
+        "ecash": {
+            "enabled": store.ecash_enabled != 0,
+            "default_payment_method": store.default_payment_method,
+            "ready": store.ecash_enabled != 0 && ecash_summary.enabled_mint_count > 0,
+            "mint_count": ecash_summary.mint_count,
+            "balance_grains": ecash_summary.balance_grains,
+            "balance_xsl": format_grains_as_xsl(ecash_summary.balance_grains),
+            "mints": mint_summaries
         }
     }))
 }
@@ -445,7 +483,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "get_store_info",
-            "description": "Retrieve store metadata, wallet mode, address pool availability, and checkout defaults.",
+            "description": "Retrieve store metadata, payment methods (ecash default + on-chain), ecash readiness, address pool availability, and checkout defaults.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -454,16 +492,21 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "create_invoice",
-            "description": "Create a new Scruple (XSL) checkout invoice. Provide either amount_xsl (decimal string, e.g. '1.5') or amount_grains (integer >= 5000).",
+            "description": "Create a new Scruple (XSL) checkout invoice (SIP-0002 ecash default with optional on-chain rail). Provide either amount_xsl (decimal string, e.g. '1.5') or amount_grains (>= 2 for ecash, >= 5000 for on-chain).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "amount_xsl": { "type": "string", "description": "Decimal XSL amount (up to 8 decimals)" },
-                    "amount_grains": { "type": "integer", "minimum": 5000, "description": "Atomic grains (1 XSL = 100,000,000 grains)" },
+                    "amount_grains": { "type": "integer", "minimum": 2, "description": "Atomic grains (1 XSL = 100,000,000 grains)" },
                     "order_id": { "type": "string" },
                     "description": { "type": "string" },
                     "expiry_secs": { "type": "integer", "minimum": 60, "maximum": 86400 },
-                    "redirect_url": { "type": "string" }
+                    "redirect_url": { "type": "string" },
+                    "payment_methods": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["ecash", "onchain"] }
+                    },
+                    "default_payment_method": { "type": "string", "enum": ["ecash", "onchain"] }
                 },
                 "additionalProperties": false
             }
@@ -495,7 +538,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "get_node_and_wallet_status",
-            "description": "Get live Scruple node sync/height/network/txindex/dsproof status and store wallet status (address_pool, static_address, or hot_wallet metadata; read-only).",
+            "description": "Get live Scruple node sync/height/network/txindex/dsproof status, store on-chain wallet status, and read-only SIP-0002 ecash mint/balance summary.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},

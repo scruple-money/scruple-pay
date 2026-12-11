@@ -3,14 +3,16 @@
   import { auth } from '../lib/auth.svelte';
   import {
     DUST_FLOOR_GRAINS,
+    ECASH_MIN_AMOUNT_GRAINS,
     formatDateTime,
     formatRelativeTime,
+    invoiceMethodBadge,
     parseXslToGrains,
     truncateMiddle,
   } from '../lib/format';
   import { router } from '../lib/router.svelte';
   import { toast } from '../lib/toast.svelte';
-  import type { Invoice, InvoiceStatus } from '../lib/types';
+  import type { Invoice, InvoiceStatus, PaymentMethod } from '../lib/types';
   import Modal from '../components/Modal.svelte';
   import StatusBadge from '../components/StatusBadge.svelte';
 
@@ -31,11 +33,19 @@
   let description = $state('');
   let expirySecs = $state('');
   let redirectUrl = $state('');
+  let railMode = $state<'default' | 'ecash_onchain' | 'ecash_only' | 'onchain_only'>('default');
+  let defaultRail = $state<PaymentMethod>('ecash');
   let creating = $state(false);
   let createError = $state<string | null>(null);
 
   const store = $derived(auth.activeStore);
   const storeId = $derived(auth.activeStore?.id ?? null);
+
+  const allowMicroEcash = $derived.by(() => {
+    if (railMode === 'ecash_only') return true;
+    if (railMode === 'onchain_only') return false;
+    return Boolean(store?.ecash_enabled && store?.ecash_ready);
+  });
 
   const statuses: Array<{ value: InvoiceStatus | ''; label: string }> = [
     { value: '', label: 'All' },
@@ -46,33 +56,55 @@
     { value: 'invalid', label: 'Invalid' },
   ];
 
-  async function fetchInvoices(id: string) {
+  let prevStoreId: string | null = null;
+  let fetchSeq = 0;
+
+  async function fetchInvoices(id: string, status: InvoiceStatus | '', pageOffset: number) {
+    const seq = ++fetchSeq;
     loading = true;
     error = null;
     try {
       const res = await api.listInvoices(id, {
-        status: statusFilter,
+        status,
         order_id: searchOrderId.trim() || undefined,
         limit,
-        offset,
+        offset: pageOffset,
       });
+      if (seq !== fetchSeq) return;
       invoices = res.items;
       total = res.total;
     } catch (err) {
+      if (seq !== fetchSeq) return;
       error = err instanceof ApiError ? err.message : 'Failed to load invoices.';
     } finally {
-      loading = false;
+      if (seq === fetchSeq) {
+        loading = false;
+      }
     }
   }
 
   $effect(() => {
     const id = storeId;
-    const _status = statusFilter;
-    const _offset = offset;
+    const status = statusFilter;
+    const pageOffset = offset;
+
+    if (id !== prevStoreId) {
+      prevStoreId = id;
+      ++fetchSeq;
+      invoices = [];
+      total = 0;
+      error = null;
+      createOpen = false;
+      if (pageOffset !== 0) {
+        offset = 0;
+        return;
+      }
+    }
+
     if (id) {
-      void _status;
-      void _offset;
-      void fetchInvoices(id);
+      void fetchInvoices(id, status, pageOffset);
+    } else {
+      loading = false;
     }
   });
 
@@ -90,6 +122,8 @@
     description = '';
     expirySecs = store ? String(store.default_expiry_secs) : '900';
     redirectUrl = '';
+    railMode = 'default';
+    defaultRail = store?.default_payment_method ?? 'ecash';
     createError = null;
     createOpen = true;
   }
@@ -104,8 +138,14 @@
       createError = parsed.error;
       return;
     }
-    if (parsed.grains < DUST_FLOOR_GRAINS) {
-      createError = 'Amount must be at least 0.00005 XSL (5,000 grains dust floor).';
+
+    if (allowMicroEcash) {
+      if (parsed.grains < ECASH_MIN_AMOUNT_GRAINS) {
+        createError = 'Amount must be at least 0.00000002 XSL (2 grains minimum for ecash).';
+        return;
+      }
+    } else if (parsed.grains < DUST_FLOOR_GRAINS) {
+      createError = 'On-chain amount must be at least 0.00005 XSL (5,000 grains dust floor). Select Ecash Only for micro-payments.';
       return;
     }
 
@@ -113,6 +153,20 @@
     if (parsedExpiry !== undefined && (!Number.isInteger(parsedExpiry) || parsedExpiry < 60 || parsedExpiry > 86400)) {
       createError = 'Expiry must be between 60 and 86,400 seconds.';
       return;
+    }
+
+    let payment_methods: PaymentMethod[] | undefined;
+    let default_payment_method: PaymentMethod | undefined;
+
+    if (railMode === 'ecash_only') {
+      payment_methods = ['ecash'];
+      default_payment_method = 'ecash';
+    } else if (railMode === 'onchain_only') {
+      payment_methods = ['onchain'];
+      default_payment_method = 'onchain';
+    } else if (railMode === 'ecash_onchain') {
+      payment_methods = parsed.grains < DUST_FLOOR_GRAINS ? ['ecash'] : ['ecash', 'onchain'];
+      default_payment_method = parsed.grains < DUST_FLOOR_GRAINS ? 'ecash' : defaultRail;
     }
 
     creating = true;
@@ -123,6 +177,8 @@
         description: description.trim() || undefined,
         expiry_secs: parsedExpiry,
         redirect_url: redirectUrl.trim() || undefined,
+        payment_methods,
+        default_payment_method,
       });
       createOpen = false;
       toast.success(`Invoice ${created.id} created.`);
@@ -137,9 +193,11 @@
 
   function handleSearchSubmit(e: SubmitEvent) {
     e.preventDefault();
-    offset = 0;
-    if (storeId) {
-      void fetchInvoices(storeId);
+    if (!storeId) return;
+    if (offset !== 0) {
+      offset = 0;
+    } else {
+      void fetchInvoices(storeId, statusFilter, 0);
     }
   }
 </script>
@@ -148,7 +206,7 @@
   <div class="page-header">
     <div>
       <h1 class="page-title">Invoices</h1>
-      <p class="page-subtitle">Create payment requests and inspect live settlement status.</p>
+      <p class="page-subtitle">Create instant Ecash &amp; On-Chain payment requests and inspect live settlement status.</p>
     </div>
     {#if store}
       <button type="button" class="btn btn-primary" onclick={openCreate}>
@@ -222,8 +280,8 @@
                 <th>Invoice ID</th>
                 <th>Order / Description</th>
                 <th>Amount</th>
-                <th>Received</th>
-                <th>Address</th>
+                <th>Method</th>
+                <th>Address / Rail</th>
                 <th>Status</th>
                 <th>Created</th>
                 <th></th>
@@ -231,6 +289,7 @@
             </thead>
             <tbody>
               {#each invoices as inv (inv.id)}
+                {@const mBadge = invoiceMethodBadge(inv)}
                 <tr
                   class="clickable"
                   onclick={() => router.navigate(`/admin/invoices/${inv.id}`)}
@@ -242,10 +301,21 @@
                       <div class="text-xs muted">{inv.description}</div>
                     {/if}
                   </td>
-                  <td class="mono tabular" style="font-weight: 600;">{inv.amount_xsl} XSL</td>
-                  <td class="mono tabular text-xs muted">{inv.received_xsl} XSL</td>
-                  <td class="mono text-xs muted" title={inv.payment_address}>
-                    {truncateMiddle(inv.payment_address, 10, 6)}
+                  <td class="mono tabular">
+                    <div style="font-weight: 600;">{inv.amount_xsl} XSL</div>
+                    {#if inv.received_grains > 0}
+                      <div class="text-xs muted">Rcvd: {inv.received_xsl}</div>
+                    {/if}
+                  </td>
+                  <td>
+                    <span class={`badge ${mBadge.cls}`}>{mBadge.label}</span>
+                  </td>
+                  <td class="mono text-xs muted" title={inv.payment_address ?? 'Ecash (no on-chain address)'}>
+                    {#if inv.payment_address}
+                      {truncateMiddle(inv.payment_address, 10, 6)}
+                    {:else}
+                      <span class="muted">Ecash</span>
+                    {/if}
                   </td>
                   <td>
                     <div class="row" style="gap: 5px;">
@@ -328,7 +398,49 @@
         placeholder="2.5"
         required
       />
-      <span class="field-hint">Up to 8 decimal places. Minimum 0.00005 XSL (5,000 grains).</span>
+      <span class="field-hint">
+        {#if allowMicroEcash}
+          Up to 8 decimal places. Ecash supports micro-amounts down to 0.00000002 XSL (2 grains); amounts below 0.00005 XSL are Ecash-only.
+        {:else}
+          Up to 8 decimal places. Minimum 0.00005 XSL (5,000 grains on-chain dust floor).
+        {/if}
+      </span>
+    </div>
+
+    <div class="form-grid">
+      <div class="field">
+        <label for="inv-rail">Payment Rails</label>
+        <select id="inv-rail" class="select" bind:value={railMode}>
+          <option value="default">
+            Store Default ({store?.default_payment_method === 'onchain' ? 'On-Chain' : 'Ecash'})
+          </option>
+          <option value="ecash_onchain">Ecash + On-Chain</option>
+          <option value="ecash_only">Ecash Only (Instant)</option>
+          <option value="onchain_only">On-Chain XSL Only</option>
+        </select>
+      </div>
+
+      {#if railMode === 'ecash_onchain'}
+        <div class="field">
+          <label for="inv-default-rail">Default Tab on Checkout</label>
+          <select id="inv-default-rail" class="select" bind:value={defaultRail}>
+            <option value="ecash">Ecash (Instant)</option>
+            <option value="onchain">On-Chain XSL</option>
+          </select>
+        </div>
+      {:else}
+        <div class="field">
+          <label for="inv-expiry">Expiry (seconds)</label>
+          <input
+            id="inv-expiry"
+            class="input mono"
+            type="number"
+            min="60"
+            max="86400"
+            bind:value={expirySecs}
+          />
+        </div>
+      {/if}
     </div>
 
     <div class="form-grid">
@@ -337,29 +449,44 @@
         <input id="inv-order" class="input mono" type="text" bind:value={orderId} placeholder="ORD-1042" />
       </div>
 
-      <div class="field">
-        <label for="inv-expiry">Expiry (seconds)</label>
-        <input
-          id="inv-expiry"
-          class="input mono"
-          type="number"
-          min="60"
-          max="86400"
-          bind:value={expirySecs}
-        />
-      </div>
+      {#if railMode === 'ecash_onchain'}
+        <div class="field">
+          <label for="inv-expiry-2">Expiry (seconds)</label>
+          <input
+            id="inv-expiry-2"
+            class="input mono"
+            type="number"
+            min="60"
+            max="86400"
+            bind:value={expirySecs}
+          />
+        </div>
+      {:else}
+        <div class="field">
+          <label for="inv-desc">Description <span class="muted">(optional)</span></label>
+          <input
+            id="inv-desc"
+            class="input"
+            type="text"
+            bind:value={description}
+            placeholder="Mechanical Keyboard"
+          />
+        </div>
+      {/if}
     </div>
 
-    <div class="field">
-      <label for="inv-desc">Description <span class="muted">(optional)</span></label>
-      <input
-        id="inv-desc"
-        class="input"
-        type="text"
-        bind:value={description}
-        placeholder="Mechanical Keyboard"
-      />
-    </div>
+    {#if railMode === 'ecash_onchain'}
+      <div class="field">
+        <label for="inv-desc-2">Description <span class="muted">(optional)</span></label>
+        <input
+          id="inv-desc-2"
+          class="input"
+          type="text"
+          bind:value={description}
+          placeholder="Mechanical Keyboard"
+        />
+      </div>
+    {/if}
 
     <div class="field">
       <label for="inv-redirect">Redirect URL <span class="muted">(optional)</span></label>

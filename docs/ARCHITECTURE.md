@@ -1,23 +1,24 @@
 # ScruplePay Architecture Specification
 
-ScruplePay is an open-source, self-hosted, non-custodial payment processor and hosted checkout server built exclusively for the **Scruple (`XSL` / `℈`)** cryptocurrency.
+ScruplePay is an open-source, self-hosted payment processor and hosted checkout server built exclusively for the **Scruple (`XSL` / `℈`)** cryptocurrency, supporting **SIP-0002 post-quantum Ecash (`scruple-mint`) as the default payment method** alongside **On-Chain XSL** (watch-only cold wallets or optional per-store hot wallet).
 
 ---
 
 ## 1. Design Principles & Tech Stack
 
-- **Strictly Non-Custodial / Watch-Only**: Private keys and wallet seeds never touch the ScruplePay server. Payment reception uses pre-generated watch-only address pools or static/multisig cold addresses verified against a validating Scruple node.
-- **Zero Modifications to Scruple Node Software**: Integrates exclusively with the upstream `scruple` validating node (`github.com/scruple-money/scruple`, pinned `v0.0.2`) over its native HTTP/1.1 JSON-RPC interface.
-- **Minimal-Ops Self-Hosting**: Single Rust binary serves the REST API, SSE checkout event stream, MCP endpoint, webhook worker, chain watcher, AND the compiled Svelte 5 frontend bundle. SQLite in WAL mode eliminates external database operations. `docker compose up` brings up the entire stack (`scruple-node` + `scruplepay`).
+- **Ecash-First with Full On-Chain Fallback**: New stores default to **SIP-0002 Ecash (`default_payment_method = "ecash"`)** backed by merchant-allowlisted `scruple-mint` federations for instant, sub-dust-capable checkout finality (verified via Winterfell FRI STARK proofs and NIST FIPS-204 ML-DSA-65 quorum attestations), while preserving full **On-Chain XSL** support (`address_pool`, `static_address` / `v2` multisig, and optional `hot_wallet`) — either dual-rail or single-rail.
+- **Zero Modifications to Upstream Scruple Software**: Integrates exclusively with the upstream `scruple` validating node (`github.com/scruple-money/scruple`, pinned `v0.0.2`) over its native HTTP/1.1 JSON-RPC interface, and with `scruple-mint` federations (`github.com/scruple-money/scruple-mint`, SIP-0002 v1.1) via the pure-Rust `scruple-cash-{core,zk,wallet}` client crates over HTTP/JSON.
+- **Minimal-Ops Self-Hosting**: Single Rust binary serves the REST API, SSE checkout event stream, MCP endpoint, webhook worker, chain/melt watcher, AND the compiled Svelte 5 frontend bundle. SQLite in WAL mode eliminates external database operations. `docker compose up` brings up `scruple-node` + `scruple-pay`, with optional `SCRUPLE_MINT_URL` / `SCRUPLE_MINT_URLS` wiring to any local or external `scruple-mint` federation.
 
 ### Stack Summary
 | Layer | Choice | Notes |
 | --- | --- | --- |
-| Backend | Rust (`edition = "2021"`, `rustc 1.98+`), Axum `0.8`, Tokio `1` | Pure Rust, zero C++/SQIsign/RandomX build deps in ScruplePay itself |
-| Database | SQLite via SQLx `0.8` | WAL mode, `foreign_keys = ON`, `busy_timeout = 5000ms`, embedded migrations |
+| Backend | Rust (`edition = "2021"`, `rustc 1.80+`), Axum `0.8`, Tokio `1` | 100% pure Rust, zero C/C++ build deps in ScruplePay (`sqisign-rs`, Winterfell STARKs, ML-DSA-65) |
+| Ecash (L2 Default) | `scruple-cash-core`, `scruple-cash-zk`, `scruple-cash-wallet` (SIP-0002 v1.1) | Pure-Rust post-quantum ecash client SDK talking HTTP/JSON to external `scruple-mint` guardians |
+| Database | SQLite via SQLx `0.8` | WAL mode, `foreign_keys = ON`, `busy_timeout = 5000ms`, embedded migrations (`0001`–`0003`) |
 | Frontend | Svelte 5 + Vite + TypeScript | Static build (`frontend/dist`) served by Axum with SPA fallback; offline `qrcode` rendering |
-| Node | Upstream `scruple node` (`v0.0.2`) | Embedded Docker service or external node, `--txindex` enabled |
-| Auth & Crypto | `argon2` (Argon2id), `aes-gcm` (AES-256-GCM), `hmac`/`sha2` (HMAC-SHA256), `subtle` | Constant-time checks, no hardcoded default secrets |
+| Node (L1) | Upstream `scruple node` (`v0.0.2`) | Embedded Docker service or external node, `--txindex` enabled |
+| Auth & Crypto | `argon2` (Argon2id), `aes-gcm` (AES-256-GCM), `hmac`/`sha2` (HMAC-SHA256), `blake3`, `subtle` | Constant-time checks, RFC 6238 TOTP 2FA, no hardcoded default secrets |
 | Tooling | `cargo`, `npm` (not pnpm/bun), `docker compose` | Verified on local toolchain |
 
 ---
@@ -450,13 +451,15 @@ ScruplePay exposes a native **Model Context Protocol (MCP)** server over **Strea
 - JSON-RPC methods supported: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`.
 
 ### 7.2 Tools
+> **Read-Only Ecash & Wallet Isolation:** All MCP tools are strictly scoped to the API key's `store_id` and surface ecash readiness, mint summaries, and invoice ecash payment details (`default_payment_method`, `ecash_enabled`, `onchain_enabled`, `paid_method`, `ecash`) cleanly alongside on-chain fields. API keys and MCP endpoints **never** expose ecash wallet seeds/notes, hot-wallet seeds, or outgoing send/melt capabilities.
+
 | Tool Name | Required Scope | Inputs | Output |
 | --- | --- | --- | --- |
-| `get_store_info` | `store:read` | `{}` | Store details, wallet mode, pool availability, settings |
-| `create_invoice` | `invoices:write` | `{ amount_xsl?: string, amount_grains?: int, order_id?: string, description?: string, expiry_secs?: int, redirect_url?: string }` | Created invoice + `checkout_url` + `payment_address` + `payment_uri` |
-| `get_invoice` | `invoices:read` | `{ invoice_id: string }` | Invoice details, status, confirmations, payments |
-| `list_invoices` | `invoices:read` | `{ status?: string, order_id?: string, limit?: int }` | Matching invoices list + total |
-| `get_node_and_wallet_status` | `store:read` | `{}` | Live Scruple node sync/height/network/txindex/dsproof status + store wallet pool counts |
+| `get_store_info` | `store:read` | `{}` | Store details, `default_payment_method`, `ecash_enabled`, `onchain_enabled`, ecash mint count/readiness/balance, on-chain wallet mode & pool availability |
+| `create_invoice` | `invoices:write` | `{ amount_xsl?: string, amount_grains?: int, order_id?: string, description?: string, expiry_secs?: int, redirect_url?: string, payment_methods?: ("ecash" \| "onchain")[], default_payment_method?: "ecash" \| "onchain" }` | Created invoice + `checkout_url` + ecash payment details (`ecash`) and/or nullable `payment_address` + `payment_uri` |
+| `get_invoice` | `invoices:read` | `{ invoice_id: string }` | Invoice details, `default_payment_method`, `paid_method`, `ecash`, status, confirmations, ecash & on-chain payments |
+| `list_invoices` | `invoices:read` | `{ status?: string, order_id?: string, limit?: int }` | Matching invoices list (including `paid_method` & payment method flags) + total |
+| `get_node_and_wallet_status` | `store:read` | `{}` | Live Scruple node sync/height/network/txindex/dsproof status + store ecash mint readiness/balance & on-chain wallet pool counts |
 | `list_webhooks` | `webhooks:manage` | `{}` | Store webhooks + recent delivery summary |
 | `create_webhook` | `webhooks:manage` | `{ url: string, events: string[] }` | Created webhook + signing secret |
 | `test_webhook` | `webhooks:manage` | `{ webhook_id: string }` | Delivery result (HTTP status, success/error) |
@@ -468,7 +471,7 @@ ScruplePay exposes a native **Model Context Protocol (MCP)** server over **Strea
 1. **Zero Hardcoded Weak Secrets**:
    - Encryption master key (`32 bytes`) loaded from `SCRUPLEPAY_MASTER_KEY` (64-hex).
    - If unset, ScruplePay automatically generates a CSPRNG 32-byte key on first boot and writes it atomically to `<SCRUPLEPAY_DATA_DIR>/.master_key` with Unix mode `0600` (loaded on subsequent restarts). If the key file exists with invalid format, the server refuses to start.
-2. **Encryption at Rest**: AES-256-GCM (random 96-bit nonce per encryption, stored as `v1:<base64(nonce || ciphertext)>`) for `webhooks.secret_encrypted` and `node_settings.rpc_token_encrypted`.
+2. **Encryption at Rest**: AES-256-GCM (random 96-bit nonce per encryption, stored as `v1:<base64(nonce || ciphertext)>`) for `webhooks.secret_encrypted`, `node_settings.rpc_token_encrypted`, `store_hot_wallets.master_seed_encrypted`, and `users.totp_*_secret_enc`. Per-store SIP-0002 ecash wallet files (`<data_dir>/ecash/<store_id>/wallet.json`) are encrypted using a store-specific key derived from `SCRUPLEPAY_MASTER_KEY` / `.master_key` (see Section 12.5).
 3. **Password & Token Hygiene**:
    - Passwords hashed with Argon2id (`m=19456 KiB, t=2, p=1`, random 16-byte salt). Minimum password length 12 chars.
    - Session cookies (`32-byte` CSPRNG hex) and API keys (`sp_` + `32-byte` CSPRNG hex) are stored strictly as SHA-256 hashes in SQLite.
@@ -476,11 +479,14 @@ ScruplePay exposes a native **Model Context Protocol (MCP)** server over **Strea
 4. **CSRF Protection**: Every authenticated session has a unique 32-byte `csrf_token` returned on login / `/api/admin/auth/me`. All mutating cookie-authenticated requests MUST include matching `X-CSRF-Token` verified with `subtle::ConstantTimeEq`.
 5. **Rate Limiting**: In-memory token-bucket rate limiter keyed by client IP:
    - Auth login / setup: `10 req / min`
+   - Public checkout ecash redemption (`POST /api/v1/checkout/{invoice_id}/ecash`): `10 req / min` (plus bounded STARK proving semaphore of `4` concurrent proofs)
+   - Heavy admin ecash wallet operations (`receive`, `consolidate`, `migrate`): `15 req / min`
    - Public checkout API & SSE connects: `120 req / min`
    - Merchant API & MCP: `300 req / min`
-6. **Input & URL Safety**:
+6. **Input, Header & URL Safety**:
    - `redirect_url` and `logo_url` validated to allow only `http://` or `https://` (blocks `javascript:`, `data:`, etc.).
    - Security response headers on all responses: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Content-Security-Policy` allowing self scripts/styles/images/connect.
+   - Secret-bearing API responses (`/api/admin/setup`, `/ecash/init`, `/ecash/mints`, `/ecash/send`, `/wallet/hot/create`, `/wallet/hot/import`) additionally set `Cache-Control: no-store, private`.
    - Request body size limit: `1 MiB` via `tower_http::limit::RequestBodyLimitLayer`.
 
 ---
@@ -491,9 +497,11 @@ ScruplePay exposes a native **Model Context Protocol (MCP)** server over **Strea
   - `scruple-node`: Multi-stage Dockerfile building upstream `github.com/scruple-money/scruple` (`v0.0.2`, `cargo build --release --bin scruple --locked`), running as UID/GID `1000:1000`. Command:
     `scruple node --network ${SCRUPLE_NETWORK:-mainnet} --data-dir /data --p2p 0.0.0.0:${SCRUPLE_P2P_PORT:-18333} --rpc 0.0.0.0:${SCRUPLE_RPC_PORT:-18332} --rpc-cookie /cookie/.cookie --txindex`
   - P2P port exposed optionally (`18333`), RPC port (`18332`) stays **strictly internal** to the Docker network (never published to host).
-  - `scruplepay`: Multi-stage Dockerfile (builds Svelte 5 `frontend/dist` + Rust release binary `scruplepay`), runs as UID/GID `1000:1000`, mounts shared `scruple-cookie:/cookie:ro` and persistent `scruplepay-data:/data`. Publishes HTTP port `${SCRUPLEPAY_PORT:-8080}`.
+  - `scruplepay`: Multi-stage Dockerfile (builds Svelte 5 `frontend/dist` + Rust release binary `scruplepay`; the `rust:1-bookworm` builder stage explicitly installs `git` and `ca-certificates` so `cargo build --release --locked` fetches pinned `scruple-mint` git crates cleanly from build context `.`), runs as UID/GID `1000:1000`, mounts shared `scruple-cookie:/cookie:ro` and persistent `scruplepay-data:/data`. Publishes HTTP port `${SCRUPLEPAY_PORT:-8080}`.
 - **External Node Option**:
-  - Run `docker compose up scruplepay` (or set `SCRUPLE_NODE_MODE=external`, `SCRUPLE_RPC_URL=http://...`, `SCRUPLE_RPC_TOKEN=...` or mount external cookie path) — or update node settings live in the Admin UI.
+  - Run `docker compose -f docker-compose.external-node.yml up -d` (setting `SCRUPLE_NODE_MODE=external`, `SCRUPLE_RPC_URL=http://...`, `SCRUPLE_RPC_TOKEN=...` or mounting an external `.cookie` path) — or update node settings live in the Admin UI.
+- **SIP-0002 Ecash Mint Wiring (`scruple-mint`)**:
+  - Both `docker-compose.yml` and `docker-compose.external-node.yml` pass optional `SCRUPLE_MINT_URL` and `SCRUPLE_MINT_URLS` through to `scruple-pay` and configure `extra_hosts: ["host.docker.internal:host-gateway"]` so `scruple-pay` can connect to either an external HTTPS `scruple-mint` federation or a local/host `scruple-mint` (`http://host.docker.internal:<port>`, requiring `SCRUPLE_MINT_ALLOW_LOCAL=true` on `testnet`/`mainnet`; defaults to `true` on `devnet`). Mints are explicitly joined and allowlisted per store in Admin -> Wallet -> Ecash (or during initial setup via `SetupRequest.ecash_mint_url`).
 
 ---
 
@@ -655,3 +663,151 @@ All endpoints live under `/api/admin/stores/{store_id}/wallet...` and require `A
 - `core-wallet-2fa` builds TOTP 2FA, login challenges, recovery codes, hot-wallet lifecycle, balance/receive/transactions/fee-estimate/2FA-enforced send, hot-wallet invoice allocation, watcher broadcast reconciliation, and full integration tests using the frozen `scruple::{hd,tx}` and `ScrupleGateway` contracts.
 - `ui-wallet-2fa` builds the 2FA login challenge step, Account Security (2FA setup QR/URI, confirm, recovery codes modal, disable/regenerate), and full Wallet Send / Receive / Balance / Tx History + Hot Wallet Create (with 24-word backup confirmation) & Import UI strictly against Sections 11.3–11.4.
 
+
+---
+
+## 12. Phase 3 Addendum: SIP-0002 Ecash as Default Payment Method (`scruple-mint`)
+
+This addendum locks the protocol, database, checkout, admin wallet, security, and environment configuration contracts that make **post-quantum SIP-0002 Ecash** (via external `scruple-mint` federations) the **default payment method** in ScruplePay, seamlessly coexisting with **On-Chain XSL**.
+
+### 12.1 SIP-0002 v1.1 Protocol & Pure-Rust Crate Integration
+
+ScruplePay integrates with `scruple-mint` (`github.com/scruple-money/scruple-mint`, SIP-0002 v1.1 — 100% pure Rust, zero C/C++ dependencies, 100% post-quantum). **Important: SIP-0002 is NOT Cashu** — there are no Cashu keysets or power-of-2 blind signatures:
+
+- **Arbitrary-Amount Notes & STARK Spends**: Notes hold arbitrary integer grain amounts (`1 <= amount < 2^62`, `1 XSL = 100,000,000 grains`) hidden inside BLAKE3 commitments in depth-28 append-only Merkle trees (`2^28 = 268,435,456` leaves per `tree_id`, auto-rotating at 75% capacity), spent via **Winterfell FRI STARK proofs** (`suite_id = 0x01`, `<= 65,536` B raw) and `cm`-bound nullifiers.
+- **BFT Federation Consensus & Attestations**: Federations consist of `N` guardians (`1..=15`) with strict BFT quorum `3M > 2N` (`FederatedXsl2Tiered`, e.g., 3-of-4 or 5-of-7) or `1-of-1` (`SingleNodeDev`). Each federation is uniquely identified by an immutable `federation_id = BLAKE3("scruple-ecash-fed-v1" || M || N || suite_id || sorted_guardian_descriptors)`. Every root/mint/swap response carries `>= M` NIST **FIPS-204 ML-DSA-65** guardian signatures over `EpochAttestation`, verified locally before funds are credited.
+- **Bearer Token Wire Format (`TokenV1`)**:
+  - `scashA<unpadded-base64url(payload || blake3_4byte_checksum)>` (~125–150 chars for 1 note).
+  - Strict canonical LEB128 + EOF + 4-byte `BLAKE3("scruple-ecash-token-v1" || payload)` checksum enforced by `TokenV1::decode_string`.
+  - Swap/melt limits: `1 <= inputs <= 4` (all within a single `in_tree_id`) and `<= 4` outputs (`MAX_SWAP_INPUTS = 4`, `MAX_SWAP_OUTPUTS = 4`).
+  - Default `swap_fee_grains = 1` grain; L1 `DUST_FLOOR = 5,000` grains (enforced on L1 mint and melt quotes; default `min_melt_fee_reserve_grains = 5,000`).
+- **Crate Wiring & Build Profile**:
+  - `backend/Cargo.toml` pins `scruple-cash-core`, `scruple-cash-zk`, and `scruple-cash-wallet` (plus `scruple-mint-api` and `scruple-mint-fed` in `[dev-dependencies]` for live in-process HTTP E2E tests) via GitHub commit `rev` (`git = "https://github.com/scruple-money/scruple-mint.git", rev = "9833026ede8fb1286cd94a2a4328a334c9170764"`), so `cargo test --locked`, CI, and `docker build .` work standalone with no sibling repository checkout.
+  - For local co-development against a sibling `../scruple-mint` checkout, use an untracked local `.cargo/config.toml` patch override:
+    ```toml
+    [patch."https://github.com/scruple-money/scruple-mint.git"]
+    scruple-cash-core = { path = "../scruple-mint/crates/scruple-cash-core" }
+    scruple-cash-zk = { path = "../scruple-mint/crates/scruple-cash-zk" }
+    scruple-cash-wallet = { path = "../scruple-mint/crates/scruple-cash-wallet" }
+    scruple-mint-api = { path = "../scruple-mint/crates/scruple-mint-api" }
+    scruple-mint-fed = { path = "../scruple-mint/crates/scruple-mint-fed" }
+    ```
+  - Root `Cargo.toml` sets `opt-level = 3` under `[profile.dev.package.*]` for `winterfell`, `winter-prover`, `winter-math`, `winter-fri`, `winter-crypto`, `scruple-cash-zk`, and `blake3` so debug/test STARK proving runs in ~1.3s instead of ~25s.
+- **Network Safety**: Wallets enforce strict `info.network == active_network` (`Mainnet` `xsl1...`, `Testnet` `txsl1...`, `Devnet` `dxsl1...`).
+
+### 12.2 Ecash-as-Default Semantics & Checkout Flow
+
+- **Payment Method Enum**: `PaymentMethod` is `"ecash" | "onchain"`.
+- **Store Defaults**:
+  - New stores default to `default_payment_method = "ecash"`, `ecash_enabled = true`, `onchain_enabled = true`.
+  - Existing stores migrated by `0003_ecash.sql` receive `default_payment_method = 'ecash'`, `ecash_enabled = 1`, `onchain_enabled = 1`.
+- **Invoice Creation (`core::invoice::create_invoice`)**:
+  - Readiness checks:
+    - **Ecash ready**: store has `>= 1` explicitly joined and enabled mint.
+    - **On-chain ready**: store has an available `address_pool` address, a configured `static_address`, or an initialized `hot_wallet`.
+  - **Sub-dust Ecash Support**: If `amount_grains < 5,000` (below L1 `DUST_FLOOR`), ScruplePay permits **ecash-only** invoices down to `amount_grains >= 2` (so `amount > swap_fee_grains = 1`) whenever ecash is ready; if only on-chain is requested or ready, creation fails with `AMOUNT_BELOW_DUST_FLOOR`.
+  - **Ecash-Only Stores**: Stores with an enabled mint and no on-chain wallet configured can create invoices cleanly (`payment_address`, `payment_addr_hash`, `payment_addr_version`, and `payment_uri` are nullable).
+  - **On-Chain-Only Backward Compatibility**: Stores with an on-chain wallet and no mint connected yet fall back cleanly to on-chain invoices.
+  - **Dual-Rail Invoices**: When both rails are enabled and ready (and `amount_grains >= 5,000`), invoices expose both rails with `default_payment_method` set to the store's default (`"ecash"` by default). Callers may override per invoice with optional `payment_methods?: ("ecash" | "onchain")[]` and `default_payment_method?: "ecash" | "onchain"` on `CreateInvoiceRequest`.
+- **Checkout Fee Policy & Settlement**:
+  - Customer submits a `scashA...` bearer token via `POST /api/v1/checkout/{invoice_id}/ecash`.
+  - Requirement: `total_in >= invoice.amount_grains` and `total_in > swap_fee_grains`. The merchant absorbs the swap fee (`net_grains = total_in - swap_fee_grains`, typically 1 grain) so customers send the exact invoice amount.
+  - Underpayments (`total_in < invoice.amount_grains`) are **rejected BEFORE swapping**, leaving the customer's bearer token unspent.
+  - On valid submission, ScruplePay immediately executes `POST /v1/swap` against the allowlisted federation, verifies `>= M` ML-DSA-65 guardian signatures over `EpochAttestation`, credits the newly minted merchant-owned note(s), atomically marks the invoice `settled` (`paid_method = "ecash"` — instant finality, zero L1 confirmations needed), broadcasts an SSE `event: invoice` update, and enqueues the `invoice.settled` webhook.
+
+### 12.3 Database Migration `0003_ecash.sql`
+
+Executed via the single-connection `foreign_keys(false)` migration path in `db::init_pool` followed by `PRAGMA foreign_key_check`:
+
+1. **`stores` extensions**: Adds `default_payment_method TEXT NOT NULL DEFAULT 'ecash' CHECK (default_payment_method IN ('ecash', 'onchain'))`, `ecash_enabled INTEGER NOT NULL DEFAULT 1`, `onchain_enabled INTEGER NOT NULL DEFAULT 1`.
+2. **`invoices` rebuild**: Makes `payment_address`, `payment_addr_hash`, `payment_addr_version`, and `payment_uri` nullable (supporting ecash-only invoices), relaxes `amount_grains CHECK (amount_grains >= 1)`, and adds `default_payment_method`, `ecash_enabled`, `onchain_enabled`, and `paid_method` (`'ecash' | 'onchain' | NULL`).
+3. **New Tables**:
+   - `store_ecash_mints`: Store's explicit mint allowlist (`store_id`, `federation_id`, `name`, `urls_json`, `enabled`, `is_primary`, `network`, `swap_fee_grains`, `min_melt_fee_reserve_grains`, `soft_balance_cap_grains`, `status`, `reserves_healthy`, `last_synced_at`, `last_error`, timestamps).
+   - `invoice_ecash_payments`: Recorded ecash invoice redemptions (`id`, `invoice_id`, `store_id`, `federation_id`, `request_id`, `out_tree_id`, `leaf_index`, `gross_grains`, `fee_grains`, `net_grains`, `settled_at`).
+   - `ecash_transactions`: Persistent merchant ecash ledger (since `scruple-cash-wallet`'s `WalletData` stores notes and pending WAL records rather than historical logs) recording `checkout_receive`, `checkout_unapplied`, `admin_receive`, `send_token`, `melt`, `mint`, `consolidate`, and `migrate` events with `invoice_id`, `federation_id`, gross/fee/net grains, `status`, `request_id`, `quote_id`, `l1_txid`, `memo`, `destination`, and timestamps.
+4. **Background Watcher (`core::watcher`)**: Safely expires ecash-only invoices (with nullable `payment_addr_hash`) and polls pending melt quotes (`wallet.poll_melt`) to track `PENDING -> AWAITING_REFILL -> BROADCAST -> CONFIRMED | REFUNDED` and reconcile change/refund notes automatically.
+
+### 12.4 Public Checkout, Store/Invoice/Stats & Admin Ecash Wallet API Contracts
+
+#### Public Checkout Endpoints
+- **`GET /api/v1/checkout/{invoice_id}`** (`CheckoutResponse`): Preserves existing fields (`payment_address: string | null`, `payment_uri: string | null`) and adds:
+  - `default_payment_method: "ecash" | "onchain"`
+  - `ecash_enabled: boolean`, `onchain_enabled: boolean`
+  - `paid_method: "ecash" | "onchain" | null`
+  - `ecash: CheckoutEcashInfo | null`:
+    ```json
+    {
+      "enabled": true,
+      "accepted_mints": [{ "federation_id": "<64-hex>", "name": "...", "urls": ["..."], "swap_fee_grains": 1 }],
+      "amount_grains": 100000000,
+      "amount_xsl": "1.00000000",
+      "memo": "inv_...",
+      "cli_command": "scruple-cash send --fed-id <64-hex> --amount 100000000 --memo inv_...",
+      "payment_request_uri": "scruple-ecash:<64-hex>?amount=100000000&mint=...&memo=inv_..."
+    }
+    ```
+  - Each entry in `payments[]` includes `payment_method: "ecash" | "onchain"`, `federation_id?: string | null`, and `fee_grains?: number | null`.
+- **`POST /api/v1/checkout/{invoice_id}/ecash`** (public, dedicated `10 req/min/IP` rate limit + bounded `4`-permit STARK proving semaphore):
+  - Request: `{ "token": "scashA..." }`
+  - Response (`200`): `{ "invoice": CheckoutResponse, "receipt": { "federation_id", "request_id", "gross_grains", "gross_xsl", "fee_grains", "net_grains", "net_xsl", "settled_at" } }`
+  - Structured error codes: `ECASH_INVALID_TOKEN`, `ECASH_UNTRUSTED_MINT`, `ECASH_LOCKED_TOKEN_UNSUPPORTED`, `ECASH_UNDERPAID`, `ECASH_TOKEN_ALREADY_SPENT`, `ECASH_TOKEN_PENDING`, `ECASH_NOT_ENABLED`, `ECASH_CONFLICT_AFTER_SWAP` (`409 Conflict`, when a mint swap succeeded but a concurrent state transition such as on-chain finality prevented settlement — the received funds are unconditionally logged as `checkout_unapplied` in `ecash_transactions` and the error includes the receipt ID), `INVOICE_NOT_PAYABLE`, `INVOICE_EXPIRED`.
+
+#### Store, Invoice & Stats DTO Extensions
+- **`StoreResponse`**: Adds `default_payment_method`, `ecash_enabled`, `onchain_enabled`, `ecash_mint_count`, `ecash_ready`, `ecash_balance_grains`, `ecash_balance_xsl`.
+- **`CreateStoreRequest` / `UpdateStoreRequest`**: Optional `default_payment_method`, `ecash_enabled`, `onchain_enabled`.
+- **`SetupRequest` / `AuthSessionResponse`**: Optional `ecash_mint_url?: string` on `SetupRequest` joins the specified mint during initial admin setup and returns the one-time 24-word `ecash_mnemonic?: string | null` (with `Cache-Control: no-store, private`). If joining fails, any freshly initialized `wallet.json` is rolled back (preserving the one-time mnemonic for retry) and `AuthSessionResponse` includes `ecash_setup_error?: string | null` so the setup UI warns the admin explicitly.
+- **`InvoiceResponse`**: Adds `default_payment_method`, `ecash_enabled`, `onchain_enabled`, `paid_method`, `ecash: CheckoutEcashInfo | null`, and nullable `payment_address`, `payment_uri`.
+- **`StoreStatsResponse`**: Adds `ecash_balance_grains`, `ecash_balance_xsl`, `ecash_mint_count`, `ecash_ready`, `settled_ecash_grains`, `settled_ecash_xsl`, `settled_onchain_grains`, `settled_onchain_xsl`, `settled_ecash_count`, `settled_onchain_count`.
+
+#### Admin Ecash Wallet API (`/api/admin/stores/{store_id}/ecash/...`)
+All endpoints require `AdminSession` (cookie + CSRF on mutations; never accessible via API keys or MCP). Secret-bearing responses (`init`, `mints`, `send`) set `Cache-Control: no-store, private`. Custody-altering mutations marked **2FA if enabled** require a live 6-digit TOTP code (via JSON `totp_code` or `X-TOTP-Code` header) whenever `user.totp_enabled == true` and emit `audit_logs` entries:
+
+| Method & Path | Role / Auth | Request Body | Response |
+| --- | --- | --- | --- |
+| `GET .../ecash` | Store Member | — | `EcashWalletOverview`: `{ initialized, ecash_enabled, default_payment_method, default_mint_url, default_mint_urls, total_balance_grains, total_balance_xsl, total_unspent_notes, mints: EcashMintSummary[], notes_needing_consolidation, retired_tree_warning, can_spend, totp_enabled }` (`default_mint_url` joins all configured URLs by `"\n"`) |
+| `POST .../ecash/init` | Owner + CSRF (+ **2FA if enabled** when `mnemonic` supplied) | `{ mnemonic?: string, totp_code?: string }` | `{ initialized: true, mnemonic?: string }` (24-word BIP-39 phrase returned once on fresh generation; `Cache-Control: no-store, private`) |
+| `POST .../ecash/mints` | Owner + CSRF + **2FA if enabled** | `{ urls: string[], name?: string, soft_balance_cap_grains?: number, make_primary?: boolean, totp_code?: string }` | `{ mint: EcashMintSummary, mnemonic?: string }` (`Cache-Control: no-store, private`; rolls back fresh `wallet.json` on failure) |
+| `PATCH .../ecash/mints/{federation_id}` | Owner + CSRF + **2FA if enabled** | `{ name?: string, enabled?: boolean, is_primary?: boolean, soft_balance_cap_grains?: number, totp_code?: string }` | `{ mint: EcashMintSummary }` |
+| `DELETE .../ecash/mints/{federation_id}` | Owner + CSRF + **2FA if enabled** (`X-TOTP-Code`) | — | `{ deleted: true }` (refuses if unspent balance `> 0`) |
+| `POST .../ecash/mints/{federation_id}/sync` | Owner / Manager + CSRF | `{}` | `{ mint: EcashMintSummary }` (syncs federation info, reserves health, note states, and `swap_fee_grains`; preserves previous `last_synced_at` and persists `last_error` on failure) |
+| `POST .../ecash/receive` | Owner / Manager + CSRF (`15 req/min/IP`) | `{ token: string }` | `{ federation_id, gross_grains, gross_xsl, fee_grains, net_grains, net_xsl, transaction_id }` |
+| `POST .../ecash/send` | Owner + CSRF + **Mandatory 2FA** | `{ federation_id, amount_grains, memo?, totp_code }` | `{ token, federation_id, amount_grains, amount_xsl, fee_grains, change_grains, transaction_id }` (`Cache-Control: no-store, private`; minimum `1` grain) |
+| `POST .../ecash/melt` | Owner + CSRF + **Mandatory 2FA** | `{ federation_id, address, amount_grains, speed?: "batched" \| "immediate", totp_code }` | `{ quote_id, status, federation_id, amount_grains, amount_xsl, fee_reserve_grains, l1_txid, transaction_id }` |
+| `POST .../ecash/mint-quote` | Owner + CSRF | `{ federation_id, amount_grains }` | `{ quote_id, address, amount_grains, amount_xsl, state, required_confirmations, expiry_unix }` |
+| `POST .../ecash/mint-claim` | Owner + CSRF | `{ federation_id, quote_id }` (`quote_id` validated `1..=128` `[A-Za-z0-9_-]`) | `{ federation_id, quote_id, state, minted_grains, minted_xsl, transaction_id }` |
+| `POST .../ecash/consolidate` | Owner + CSRF (`15 req/min/IP`) | `{ federation_id }` | `{ federation_id, inputs_merged, fee_grains, output_grains, output_xsl, transaction_id }` |
+| `POST .../ecash/migrate` | Owner + CSRF (`15 req/min/IP`) | `{ federation_id }` | `{ federation_id, migrated_notes, migrated_grains, migrated_xsl, transaction_id }` |
+| `GET .../ecash/transactions` | Store Member | — | `{ transactions: EcashTransactionResponse[] }` |
+
+Where `EcashMintSummary` contains: `federation_id`, `name`, `urls`, `enabled`, `is_primary`, `network`, `status`, `balance_grains`, `balance_xsl`, `unspent_note_count`, `max_single_send_grains`, `max_single_send_xsl`, `swap_fee_grains`, `min_melt_fee_reserve_grains`, `soft_balance_cap_grains`, `retired_tree_grains`, `reserves_healthy`, `last_synced_at`, `last_error`.
+
+### 12.5 Ecash Security Model & Operational Invariants
+
+1. **Explicit Mint Allowlist (Prevents Rogue-Mint Theft)**: `scruple-cash-wallet::Wallet::receive()` auto-joins unknown federations referenced in a token's `gateway_url`. ScruplePay **strictly decodes `TokenV1::decode_string` first** and rejects any `token.fed_id` not present and enabled in the store's `store_ecash_mints` allowlist (`ECASH_UNTRUSTED_MINT`) BEFORE invoking `Wallet::receive()`.
+2. **Strict Token Pre-Validation, Checkout DoS Hardening & Pre-Swap `/v1/checkstate`**:
+   - `POST /api/v1/checkout/{invoice_id}/ecash` enforces a dedicated `10 req/min/IP` rate limit and a bounded STARK proving concurrency semaphore (`MAX_CONCURRENT_STARK_PROOFS = 4`).
+   - Before contacting a mint, checkout and admin receive reject malformed/non-canonical tokens (`ECASH_INVALID_TOKEN`), duplicate `(tree_id, leaf_index)` / duplicate nullifiers, locked tokens (`note.lock_desc.is_some()` -> `ECASH_LOCKED_TOKEN_UNSUPPORTED`), empty or `> 4`-note tokens, mixed `tree_id` tokens, and underpayments (`total_in < invoice.amount_grains` -> `ECASH_UNDERPAID`, preserving the customer's unspent token).
+   - Before acquiring the per-store write `Mutex<Wallet>`, allocating HD counters, saving `wallet.json`, or generating a STARK proof, ScruplePay queries the allowlisted mint's `/v1/checkstate` endpoint to reject already-spent (`ECASH_TOKEN_ALREADY_SPENT`) or in-flight (`ECASH_TOKEN_PENDING`) nullifiers in milliseconds. Definitive mint rejections (`4001`/`4002`) remove lingering `pending_receives` entries to prevent `wallet.json` bloat, and `InvalidSubtree` maps cleanly to `400 ECASH_INVALID_TOKEN`.
+3. **Immediate Swap-on-Receipt, Shared Invoice Locks & Unconditional Post-Swap Ledger Persistence**:
+   - Bearer `scashA...` tokens are never treated as paid prior to swapping because the sender knows each note's `secret`.
+   - `pay_invoice_with_ecash`, `PaymentWatcher` invoice reconciliation/expiry, and `invalidate_invoice` share a bounded, auto-evicting `Weak<AsyncMutex<()>>` `InvoiceLocks` map (verifying invoice existence before locking to prevent unauthenticated memory DoS).
+   - After executing `POST /v1/swap` (Winterfell FRI STARK proof) and verifying `>= M` NIST FIPS-204 ML-DSA-65 guardian signatures over `EpochAttestation`, ScruplePay **unconditionally persists** the `ecash_transactions` record (never rolling back received funds). If the invoice clock ticked past `expires_at` while locked, settlement still completes; if an extreme concurrent on-chain settlement already finalized the invoice, ScruplePay records `kind = 'checkout_unapplied'` and returns `409 ECASH_CONFLICT_AFTER_SWAP` with the receipt ID.
+4. **Encrypted Per-Store Wallet Store, Atomic First-Join Rollback & WAL Crash Recovery**:
+   - Each store's SIP-0002 wallet directory (`<data_dir>/ecash/<store_id>`, mode `0700`) and encrypted `wallet.json` (mode `0600`, encrypted with a store-specific key derived from `AppConfig.master_key`) are protected by per-store async init/open and mutation locks.
+   - `recover_all_existing_wallets()` runs asynchronously in a background `tokio::spawn` task after `TcpListener::bind` (never blocking server startup), reconciling interrupted `wallet.json` operations and a pre-swap `consolidate_wal.json` crash-recovery WAL.
+   - If the first `join_federation` fails (including optional mint join during `POST /api/admin/setup`, which surfaces `ecash_setup_error`), any freshly created `wallet.json` is deleted and evicted from cache so retrying cleanly generates and returns the one-time 24-word mnemonic.
+5. **Strict Multi-Vector Mint & Guardian SSRF Protection**:
+   - Outbound mint HTTP clients disable HTTP redirects (`reqwest::redirect::Policy::none()`).
+   - `validate_mint_url` performs trailing-dot normalization and async DNS resolution + IP validation (reusing the webhook SSRF denylist for loopback, RFC1918, CGNAT, ULA, multicast, broadcast, unspecified, and IPv4-mapped private addresses).
+   - Link-local and cloud metadata IPs (`169.254.0.0/16`, `fe80::/10`, `::ffff:169.254.0.0/112`) are **unconditionally blocked** in all modes.
+   - Local/private `http://` mint URLs require `SCRUPLE_MINT_ALLOW_LOCAL=true` (defaults to `true` on `devnet`, `false` on `testnet` and `mainnet`, independent of `SCRUPLEPAY_ALLOW_LOCAL_WEBHOOKS`).
+   - After `join_federation` and `sync_federation`, every `guardian_url` merged from `/v1/info` is validated against `validate_mint_url` before saving or calling `check_reserves_health`.
+6. **Mandatory Spend/Melt 2FA, Custody-Altering 2FA Gating & Audit Logging**:
+   - Outgoing `POST .../ecash/send` and `POST .../ecash/melt` (minimum `5,000` grains on L1 melts) **strictly require** store `owner` (or global `admin`) role + CSRF + a fresh, live 6-digit RFC 6238 TOTP code verified via atomic `totp_last_used_step` anti-replay (recovery codes are never accepted).
+   - When `user.totp_enabled == true`, custody-altering ecash mutations — mnemonic import (`POST .../ecash/init` with `mnemonic`) and mint allowlist mutations (`POST / PATCH / DELETE .../ecash/mints`) — also require a live 6-digit TOTP code (`totp_code` in JSON or `X-TOTP-Code` header). All ecash wallet and mint mutations emit `audit_logs` entries.
+   - Heavy admin ecash endpoints (`receive`, `consolidate`, `migrate`) are rate-limited at `15 req/min/IP`, and `claim_ecash_mint` validates `quote_id` (`1..=128` `[A-Za-z0-9_-]`) against path traversal.
+7. **Secret Hygiene, Safe Integer Accounting & 4-Input Consolidation**:
+   - Secret-bearing responses set `Cache-Control: no-store, private`; sensitive structs redact `Debug` output; mnemonics are wrapped in `Zeroizing<String>`.
+   - All `u64` grain/fee/cap conversions use checked `i64::try_from` before mutating wallet state or SQLite; `store_ecash_mints.swap_fee_grains` refreshes on sync; dual-rail settlement accumulates `received_grains = received_grains + ?`.
+   - Merchant mints default to a configurable `10,000 XSL` (`1,000,000,000,000` grains) soft balance cap, surface `notes_needing_consolidation` and `max_single_send_grains` (`MAX_SWAP_INPUTS = 4`), and provide 4-into-1 `POST .../ecash/consolidate` and sunsetting-tree `POST .../ecash/migrate`.
+8. **Environment Configuration**: Optional `SCRUPLE_MINT_URL` (single guardian URL), `SCRUPLE_MINT_URLS` (comma-separated guardian URLs for multi-guardian BFT failover), and `SCRUPLE_MINT_ALLOW_LOCAL` (explicit local/private mint opt-in; defaults to `true` on `devnet`, `false` on `testnet`/`mainnet`) are loaded by `AppConfig`. All configured URLs from `SCRUPLE_MINT_URLS` and `SCRUPLE_MINT_URL` are deduplicated and surfaced in `EcashWalletOverview` as `default_mint_urls` (and newline-joined in `default_mint_url`) to streamline multi-guardian store onboarding without ever bypassing explicit store allowlisting.

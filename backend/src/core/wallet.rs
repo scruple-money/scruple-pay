@@ -3,7 +3,7 @@
 //! concurrency-safe SQIsign spend execution.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use serde_json::json;
 use sqlx::SqlitePool;
@@ -42,20 +42,58 @@ const MAX_SKIP_SEEN_STEPS: u32 = 50;
 /// Per-store async mutex registry used to serialize concurrent hot-wallet spends,
 /// receive address generations, and hot-wallet invoice allocations so two simultaneous
 /// requests can never double-select the same UTXOs or collide on HD indices.
+/// Uses `Weak` references so idle entries are automatically evicted without leaking memory.
 #[derive(Clone, Default)]
 pub struct StoreLocks {
-    inner: Arc<AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
+    inner: Arc<AsyncMutex<HashMap<String, Weak<AsyncMutex<()>>>>>,
 }
 
 impl StoreLocks {
     pub async fn lock_store(&self, store_id: &str) -> OwnedMutexGuard<()> {
         let mutex = {
             let mut map = self.inner.lock().await;
-            map.entry(store_id.to_string())
-                .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-                .clone()
+            map.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(existing) = map.get(store_id).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(AsyncMutex::new(()));
+                map.insert(store_id.to_string(), Arc::downgrade(&fresh));
+                fresh
+            }
         };
         mutex.lock_owned().await
+    }
+}
+
+/// Bounded, auto-evicting per-invoice async mutex registry shared across checkout ecash
+/// redemption, `PaymentWatcher` invoice reconciliation/expiry, and admin invoice invalidation.
+/// Uses `Weak<AsyncMutex<()>>` so released locks are pruned and cannot be leaked by traffic.
+#[derive(Clone, Default)]
+pub struct InvoiceLocks {
+    inner: Arc<AsyncMutex<HashMap<String, Weak<AsyncMutex<()>>>>>,
+}
+
+impl InvoiceLocks {
+    pub async fn lock_invoice(&self, invoice_id: &str) -> OwnedMutexGuard<()> {
+        let mutex = {
+            let mut map = self.inner.lock().await;
+            map.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(existing) = map.get(invoice_id).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(AsyncMutex::new(()));
+                map.insert(invoice_id.to_string(), Arc::downgrade(&fresh));
+                fresh
+            }
+        };
+        mutex.lock_owned().await
+    }
+
+    /// Prune released lock entries and return the number of currently active invoice locks.
+    pub async fn active_count(&self) -> usize {
+        let mut map = self.inner.lock().await;
+        map.retain(|_, weak| weak.strong_count() > 0);
+        map.len()
     }
 }
 

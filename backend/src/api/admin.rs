@@ -1,10 +1,11 @@
 use std::collections::HashSet;
 use std::fmt;
+use std::net::IpAddr;
 use std::path::PathBuf;
 
 use axum::extract::{Path, State};
-use axum::http::header::USER_AGENT;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::{CACHE_CONTROL, PRAGMA, USER_AGENT};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use chrono::{Duration, Utc};
@@ -27,26 +28,74 @@ use crate::auth::totp::{
     normalize_totp_code, verify_totp_now, TOTP_DIGITS, TOTP_ISSUER, TOTP_PERIOD_SECS,
 };
 use crate::core::dto::{
-    build_invoice_response, ApiKeyCreatedResponse, ApiKeyResponse, GeneratedReceiveAddressResponse,
-    HotWalletCreateResponse, HotWalletImportResponse, InvoiceCountsDto, InvoiceResponse,
-    NodeSettingsResponse, PoolHealthDto, StoreResponse, StoreStatsResponse, TotpEnableResponse,
-    TotpSetupResponse, TotpStatusResponse, UserResponse, WalletBalanceResponse,
-    WalletFeeEstimateResponse, WalletReceiveResponse, WalletResponse, WalletSendResponse,
-    WalletTransactionsResponse, WebhookHealthDto,
+    ApiKeyCreatedResponse, ApiKeyResponse, EcashAddMintResponse, EcashConsolidateResponse,
+    EcashDeleteMintResponse, EcashInitResponse, EcashMeltResponse, EcashMigrateResponse,
+    EcashMintClaimResponse, EcashMintQuoteResponse, EcashMintResponse, EcashReceiveResponse,
+    EcashSendResponse, EcashTransactionsListResponse, EcashWalletOverview,
+    GeneratedReceiveAddressResponse, HotWalletCreateResponse, HotWalletImportResponse,
+    InvoiceCountsDto, InvoiceResponse, NodeSettingsResponse, PoolHealthDto, StoreResponse,
+    StoreStatsResponse, TotpEnableResponse, TotpSetupResponse, TotpStatusResponse, UserResponse,
+    WalletBalanceResponse, WalletFeeEstimateResponse, WalletReceiveResponse, WalletResponse,
+    WalletSendResponse, WalletTransactionsResponse, WebhookHealthDto,
 };
-use crate::core::invoice::invalidate_invoice;
+use crate::core::ecash as core_ecash;
+use crate::core::invoice::{hydrate_invoice_responses, invalidate_invoice};
 use crate::core::wallet::{self, SendHotWalletParams};
 use crate::db::repo::{self, CreateStoreParams, NewPoolAddress, UpdateStoreParams};
+use crate::ecash::{validate_mint_url, EcashMeltSpeed};
 use crate::error::{AppError, AppResult};
 use crate::scruple::address::parse_and_validate_address;
 use crate::types::{
-    format_grains_as_xsl, NodeConnectionConfig, NodeMode, NodeStatus, ScrupleNetwork, WalletMode,
+    format_grains_as_xsl, NodeConnectionConfig, NodeMode, NodeStatus, PaymentMethod,
+    ScrupleNetwork, WalletMode,
 };
 use zeroize::Zeroizing;
 
 const MIN_PASSWORD_LEN: usize = 12;
 const AUTH_CHALLENGE_TTL_SECS: i64 = 300;
 const AUTH_CHALLENGE_MAX_ATTEMPTS: i64 = 5;
+
+fn no_store_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store, private"));
+    headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
+    headers
+}
+
+fn resolve_store_payment_methods(
+    ecash_enabled: bool,
+    onchain_enabled: bool,
+    requested_default: Option<PaymentMethod>,
+    existing_default: Option<&str>,
+) -> AppResult<Option<String>> {
+    if !ecash_enabled && !onchain_enabled {
+        return Err(AppError::bad_request(
+            "INVALID_PAYMENT_METHODS",
+            "At least one payment method (ecash or onchain) must remain enabled",
+        ));
+    }
+    match requested_default {
+        Some(PaymentMethod::Ecash) if !ecash_enabled => Err(AppError::bad_request(
+            "INVALID_PAYMENT_METHODS",
+            "default_payment_method cannot be 'ecash' when ecash is disabled",
+        )),
+        Some(PaymentMethod::Onchain) if !onchain_enabled => Err(AppError::bad_request(
+            "INVALID_PAYMENT_METHODS",
+            "default_payment_method cannot be 'onchain' when onchain is disabled",
+        )),
+        Some(m) => Ok(Some(m.as_str().to_string())),
+        None => match existing_default {
+            Some("ecash") if !ecash_enabled => Ok(Some("onchain".to_string())),
+            Some("onchain") if !onchain_enabled => Ok(Some("ecash".to_string())),
+            Some(_) => Ok(None),
+            None => Ok(Some(if ecash_enabled {
+                PaymentMethod::Ecash.as_str().to_string()
+            } else {
+                PaymentMethod::Onchain.as_str().to_string()
+            })),
+        },
+    }
+}
 
 fn validate_email(email: &str) -> AppResult<String> {
     let trimmed = email.trim().to_ascii_lowercase();
@@ -151,6 +200,7 @@ pub struct SetupRequest {
     pub name: String,
     pub password: String,
     pub store_name: Option<String>,
+    pub ecash_mint_url: Option<String>,
 }
 
 pub async fn initial_setup(
@@ -178,6 +228,23 @@ pub async fn initial_setup(
     }
     validate_password(&req.password)?;
 
+    let network = state.scruple.current_network().await;
+    let setup_mint_urls: Vec<String> = match req.ecash_mint_url.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let mut urls = Vec::new();
+            for part in raw.split([',', '\n', '\r']) {
+                let t = part.trim();
+                if !t.is_empty() {
+                    let valid = validate_mint_url(t, network, state.config.allow_local_mints)
+                        .map_err(|msg| AppError::bad_request("INVALID_MINT_URL", msg))?;
+                    urls.push(valid);
+                }
+            }
+            urls
+        }
+        _ => Vec::new(),
+    };
+
     let pw_hash = hash_password(&req.password).map_err(AppError::Internal)?;
     let store_name = req
         .store_name
@@ -201,16 +268,52 @@ pub async fn initial_setup(
             underpayment_tolerance_grains: 0,
             logo_url: None,
             default_redirect_url: None,
+            default_payment_method: PaymentMethod::Ecash.as_str().to_string(),
+            ecash_enabled: true,
+            onchain_enabled: true,
         },
     )
     .await?;
+
+    let ip_str = ip.to_string();
+    let mut ecash_mnemonic: Option<String> = None;
+    let mut ecash_setup_error: Option<String> = None;
+    if !setup_mint_urls.is_empty() {
+        match core_ecash::add_store_ecash_mint(
+            &state.db,
+            state.ecash.as_ref(),
+            network,
+            state.config.allow_local_mints,
+            &store.id,
+            Some(&user.id),
+            &setup_mint_urls,
+            None,
+            None,
+            true,
+            Some(&ip_str),
+        )
+        .await
+        {
+            Ok(added) => {
+                ecash_mnemonic = added.mnemonic;
+            }
+            Err(err) => {
+                let err_msg = err.to_string();
+                tracing::warn!(
+                    store_id = %store.id,
+                    error = %err_msg,
+                    "initial setup mint join failed; admin can retry from Wallet -> Ecash"
+                );
+                ecash_setup_error = Some(err_msg);
+            }
+        }
+    }
 
     let raw_token = generate_hex_token(32);
     let token_hash = sha256_hex(&raw_token);
     let csrf_token = generate_hex_token(32);
     let expires_at = repo::format_rfc3339(Utc::now() + Duration::seconds(SESSION_TTL_SECS));
     let ua = headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
-    let ip_str = ip.to_string();
 
     repo::create_session(
         &state.db,
@@ -234,21 +337,28 @@ pub async fn initial_setup(
     .await;
 
     let counts = repo::get_address_pool_counts(&state.db, &store.id).await?;
-    let mut resp_headers = HeaderMap::new();
+    let ecash_summary =
+        core_ecash::load_store_ecash_summary(&state.db, state.ecash.as_ref(), network, &store.id)
+            .await?;
+    let mut resp_headers = no_store_headers();
     attach_cookie(
         &mut resp_headers,
         build_session_cookie(&raw_token, state.config.secure_cookies),
     );
 
-    Ok((
-        StatusCode::CREATED,
-        resp_headers,
-        Json(json!({
-            "user": UserResponse::from(user),
-            "store": StoreResponse::from_row(store, &counts),
-            "csrf_token": csrf_token
-        })),
-    ))
+    let mut payload = json!({
+        "user": UserResponse::from(user),
+        "store": StoreResponse::from_row(store, &counts, &ecash_summary),
+        "csrf_token": csrf_token
+    });
+    if let Some(m) = ecash_mnemonic {
+        payload["ecash_mnemonic"] = json!(m);
+    }
+    if let Some(err_msg) = ecash_setup_error {
+        payload["ecash_setup_error"] = json!(err_msg);
+    }
+
+    Ok((StatusCode::CREATED, resp_headers, Json(payload)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -526,10 +636,14 @@ pub async fn auth_me(
 ) -> AppResult<Json<Value>> {
     let is_admin = session.is_global_admin();
     let stores_rows = repo::list_stores_for_user(&state.db, &session.user.id, is_admin).await?;
+    let network = state.scruple.current_network().await;
     let mut stores = Vec::with_capacity(stores_rows.len());
     for s in stores_rows {
         let counts = repo::get_address_pool_counts(&state.db, &s.id).await?;
-        stores.push(StoreResponse::from_row(s, &counts));
+        let ecash_summary =
+            core_ecash::load_store_ecash_summary(&state.db, state.ecash.as_ref(), network, &s.id)
+                .await?;
+        stores.push(StoreResponse::from_row(s, &counts, &ecash_summary));
     }
     let recovery_codes_remaining =
         repo::count_remaining_recovery_codes(&state.db, &session.user.id).await?;
@@ -991,10 +1105,14 @@ pub async fn list_stores(
 ) -> AppResult<Json<Value>> {
     let stores =
         repo::list_stores_for_user(&state.db, &session.user.id, session.is_global_admin()).await?;
+    let network = state.scruple.current_network().await;
     let mut items = Vec::with_capacity(stores.len());
     for s in stores {
         let counts = repo::get_address_pool_counts(&state.db, &s.id).await?;
-        items.push(StoreResponse::from_row(s, &counts));
+        let ecash_summary =
+            core_ecash::load_store_ecash_summary(&state.db, state.ecash.as_ref(), network, &s.id)
+                .await?;
+        items.push(StoreResponse::from_row(s, &counts, &ecash_summary));
     }
     Ok(Json(json!({ "items": items })))
 }
@@ -1009,6 +1127,9 @@ pub struct CreateStoreRequest {
     pub underpayment_tolerance_grains: Option<i64>,
     pub logo_url: Option<String>,
     pub default_redirect_url: Option<String>,
+    pub default_payment_method: Option<PaymentMethod>,
+    pub ecash_enabled: Option<bool>,
+    pub onchain_enabled: Option<bool>,
 }
 
 pub async fn create_store(
@@ -1065,6 +1186,16 @@ pub async fn create_store(
         _ => None,
     };
 
+    let ecash_enabled = req.ecash_enabled.unwrap_or(true);
+    let onchain_enabled = req.onchain_enabled.unwrap_or(true);
+    let default_payment_method = resolve_store_payment_methods(
+        ecash_enabled,
+        onchain_enabled,
+        req.default_payment_method,
+        None,
+    )?
+    .unwrap_or_else(|| PaymentMethod::Ecash.as_str().to_string());
+
     let store = repo::create_store_with_owner(
         &state.db,
         &session.user.id,
@@ -1077,14 +1208,21 @@ pub async fn create_store(
             underpayment_tolerance_grains,
             logo_url,
             default_redirect_url,
+            default_payment_method,
+            ecash_enabled,
+            onchain_enabled,
         },
     )
     .await?;
 
     let counts = repo::get_address_pool_counts(&state.db, &store.id).await?;
+    let network = state.scruple.current_network().await;
+    let ecash_summary =
+        core_ecash::load_store_ecash_summary(&state.db, state.ecash.as_ref(), network, &store.id)
+            .await?;
     Ok((
         StatusCode::CREATED,
-        Json(StoreResponse::from_row(store, &counts)),
+        Json(StoreResponse::from_row(store, &counts, &ecash_summary)),
     ))
 }
 
@@ -1098,7 +1236,15 @@ pub async fn get_store(
         .await?
         .ok_or_else(|| AppError::not_found("STORE_NOT_FOUND", "Store not found"))?;
     let counts = repo::get_address_pool_counts(&state.db, &store_id).await?;
-    Ok(Json(StoreResponse::from_row(store, &counts)))
+    let network = state.scruple.current_network().await;
+    let ecash_summary =
+        core_ecash::load_store_ecash_summary(&state.db, state.ecash.as_ref(), network, &store_id)
+            .await?;
+    Ok(Json(StoreResponse::from_row(
+        store,
+        &counts,
+        &ecash_summary,
+    )))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1114,6 +1260,9 @@ pub struct UpdateStoreRequest {
     pub logo_url: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub default_redirect_url: Option<Option<String>>,
+    pub default_payment_method: Option<PaymentMethod>,
+    pub ecash_enabled: Option<bool>,
+    pub onchain_enabled: Option<bool>,
 }
 
 fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
@@ -1194,6 +1343,23 @@ pub async fn update_store(
         None => None,
     };
 
+    let existing_store = repo::get_store_by_id(&state.db, &store_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("STORE_NOT_FOUND", "Store not found"))?;
+
+    let next_ecash = req
+        .ecash_enabled
+        .unwrap_or(existing_store.ecash_enabled != 0);
+    let next_onchain = req
+        .onchain_enabled
+        .unwrap_or(existing_store.onchain_enabled != 0);
+    let next_default_method = resolve_store_payment_methods(
+        next_ecash,
+        next_onchain,
+        req.default_payment_method,
+        Some(&existing_store.default_payment_method),
+    )?;
+
     let updated = repo::update_store(
         &state.db,
         &store_id,
@@ -1207,12 +1373,23 @@ pub async fn update_store(
             brand_color,
             logo_url,
             default_redirect_url,
+            default_payment_method: next_default_method,
+            ecash_enabled: req.ecash_enabled,
+            onchain_enabled: req.onchain_enabled,
         },
     )
     .await?;
 
     let counts = repo::get_address_pool_counts(&state.db, &store_id).await?;
-    Ok(Json(StoreResponse::from_row(updated, &counts)))
+    let network = state.scruple.current_network().await;
+    let ecash_summary =
+        core_ecash::load_store_ecash_summary(&state.db, state.ecash.as_ref(), network, &store_id)
+            .await?;
+    Ok(Json(StoreResponse::from_row(
+        updated,
+        &counts,
+        &ecash_summary,
+    )))
 }
 
 pub async fn delete_store(
@@ -1305,17 +1482,13 @@ pub async fn store_stats(
     let (recent_rows, _) =
         repo::list_invoices_for_store(&state.db, &store_id, None, None, 10, 0).await?;
 
-    let mut recent_invoices = Vec::with_capacity(recent_rows.len());
-    for r in recent_rows {
-        let payments = repo::list_invoice_payments(&state.db, &r.id).await?;
-        recent_invoices.push(build_invoice_response(
-            &r,
-            payments,
-            &state.config.public_url,
-        ));
-    }
+    let recent_invoices =
+        hydrate_invoice_responses(&state.db, &store_id, recent_rows, &state.config.public_url)
+            .await?;
 
     let settled_grains = inv_stats.total_settled_grains.max(0) as u64;
+    let settled_ecash_grains = inv_stats.settled_ecash_grains.max(0) as u64;
+    let settled_onchain_grains = inv_stats.settled_onchain_grains.max(0) as u64;
     let total_invoices = inv_stats.count_new
         + inv_stats.count_processing
         + inv_stats.count_settled
@@ -1323,11 +1496,26 @@ pub async fn store_stats(
         + inv_stats.count_invalid;
     let low_pool_warning =
         store.wallet_mode == "address_pool" && pool_counts.available <= store.low_pool_threshold;
+    let network = state.scruple.current_network().await;
+    let ecash_summary =
+        core_ecash::load_store_ecash_summary(&state.db, state.ecash.as_ref(), network, &store_id)
+            .await?;
+    let ecash_ready = store.ecash_enabled != 0 && ecash_summary.enabled_mint_count > 0;
 
     Ok(Json(StoreStatsResponse {
         store_id,
         total_settled_grains: settled_grains,
         total_settled_xsl: format_grains_as_xsl(settled_grains),
+        ecash_balance_grains: ecash_summary.balance_grains,
+        ecash_balance_xsl: format_grains_as_xsl(ecash_summary.balance_grains),
+        ecash_mint_count: ecash_summary.mint_count,
+        ecash_ready,
+        settled_ecash_grains,
+        settled_ecash_xsl: format_grains_as_xsl(settled_ecash_grains),
+        settled_onchain_grains,
+        settled_onchain_xsl: format_grains_as_xsl(settled_onchain_grains),
+        settled_ecash_count: inv_stats.settled_ecash_count,
+        settled_onchain_count: inv_stats.settled_onchain_count,
         counts: InvoiceCountsDto {
             new: inv_stats.count_new,
             processing: inv_stats.count_processing,
@@ -1372,6 +1560,7 @@ pub async fn admin_invalidate_invoice(
         state.scruple.as_ref(),
         &state.event_bus,
         &state.webhooks,
+        &state.invoice_locks,
         &state.config.public_url,
         &store_id,
         &invoice_id,
@@ -1530,7 +1719,7 @@ pub async fn create_hot_wallet(
     session: AdminSession,
     Path(store_id): Path<String>,
     body: Option<Json<CreateHotWalletRequest>>,
-) -> AppResult<(StatusCode, Json<HotWalletCreateResponse>)> {
+) -> AppResult<(StatusCode, HeaderMap, Json<HotWalletCreateResponse>)> {
     require_store_access(&state.db, &session, &store_id, StoreRole::Owner).await?;
     let activate = body.and_then(|Json(b)| b.activate).unwrap_or(true);
     let ip_str = ip.to_string();
@@ -1547,7 +1736,7 @@ pub async fn create_hot_wallet(
     )
     .await?;
 
-    Ok((StatusCode::CREATED, Json(resp)))
+    Ok((StatusCode::CREATED, no_store_headers(), Json(resp)))
 }
 
 #[derive(Deserialize)]
@@ -1573,7 +1762,7 @@ pub async fn import_hot_wallet(
     session: AdminSession,
     Path(store_id): Path<String>,
     Json(req): Json<ImportHotWalletRequest>,
-) -> AppResult<(StatusCode, Json<HotWalletImportResponse>)> {
+) -> AppResult<(StatusCode, HeaderMap, Json<HotWalletImportResponse>)> {
     require_store_access(&state.db, &session, &store_id, StoreRole::Owner).await?;
     let activate = req.activate.unwrap_or(true);
     let gap_limit = req.gap_limit.unwrap_or(20);
@@ -1593,7 +1782,7 @@ pub async fn import_hot_wallet(
     )
     .await?;
 
-    Ok((StatusCode::CREATED, Json(resp)))
+    Ok((StatusCode::CREATED, no_store_headers(), Json(resp)))
 }
 
 pub async fn confirm_hot_wallet_backup(
@@ -1695,7 +1884,7 @@ pub async fn estimate_wallet_fee(
     Ok(Json(resp))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct SendWalletRequest {
     pub recipient_address: String,
     pub amount_grains: Option<u64>,
@@ -1710,6 +1899,21 @@ pub struct SendWalletRequest {
     pub totp_code: String,
 }
 
+impl fmt::Debug for SendWalletRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SendWalletRequest")
+            .field("recipient_address", &self.recipient_address)
+            .field("amount_grains", &self.amount_grains)
+            .field("amount_xsl", &self.amount_xsl)
+            .field("send_max", &self.send_max)
+            .field("fee_rate_grains_per_byte", &self.fee_rate_grains_per_byte)
+            .field("fast_fluff", &self.fast_fluff)
+            .field("note", &self.note)
+            .field("totp_code", &"[REDACTED]")
+            .finish()
+    }
+}
+
 pub async fn send_wallet_funds(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
@@ -1719,47 +1923,10 @@ pub async fn send_wallet_funds(
 ) -> AppResult<(StatusCode, Json<WalletSendResponse>)> {
     state.rate_limiters.totp.check(ip)?;
 
-    // 1. Store owner (or global admin) ONLY.
-    require_store_access(&state.db, &session, &store_id, StoreRole::Owner).await?;
+    let (actor_user_id, matched_step) =
+        verify_owner_live_totp(&state, &session, &store_id, &req.totp_code).await?;
 
-    // 2. Mandatory 2FA setup check (reload fresh user row).
-    let user = repo::get_user_by_id(&state.db, &session.user.id)
-        .await?
-        .ok_or_else(|| AppError::unauthorized("UNAUTHORIZED", "User not found"))?;
-    if user.totp_enabled == 0 {
-        return Err(AppError::forbidden(
-            "TOTP_SETUP_REQUIRED",
-            "Enable 2FA in Account Security before sending funds",
-        ));
-    }
-
-    // 3. Strictly require a live, non-replayed 6-digit TOTP code (recovery codes are NEVER accepted).
-    let digits = normalize_totp_code(&req.totp_code).ok_or_else(|| {
-        AppError::bad_request(
-            "TOTP_REQUIRED",
-            "A live 6-digit authenticator code is required to send funds",
-        )
-    })?;
-    let enc_secret = user
-        .totp_secret_enc
-        .as_deref()
-        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("totp_enabled user missing secret")))?;
-    let secret = Zeroizing::new(
-        decrypt_secret(&state.config.master_key, enc_secret).map_err(AppError::Internal)?,
-    );
-    let matched_step = verify_totp_now(&secret, &digits)
-        .ok_or_else(|| AppError::unauthorized("TOTP_INVALID", "Invalid authenticator code"))?;
-    if user
-        .totp_last_used_step
-        .is_some_and(|last| matched_step <= last)
-    {
-        return Err(AppError::unauthorized(
-            "TOTP_INVALID",
-            "Authenticator code has already been used; wait for the next 30-second code",
-        ));
-    }
-
-    // 4. Execute serialized UTXO selection, atomic TOTP step claim, SQIsign signing, and broadcast.
+    // Execute serialized UTXO selection, atomic TOTP step claim, SQIsign signing, and broadcast.
     let ip_str = ip.to_string();
     let resp = wallet::send_hot_wallet_funds(
         &state.db,
@@ -1768,7 +1935,7 @@ pub async fn send_wallet_funds(
         &state.store_locks,
         SendHotWalletParams {
             store_id: &store_id,
-            actor_user_id: &user.id,
+            actor_user_id: &actor_user_id,
             totp_matched_step: matched_step,
             recipient_address: &req.recipient_address,
             amount_grains: req.amount_grains,
@@ -2121,4 +2288,645 @@ pub async fn update_node_settings(
         "settings": NodeSettingsResponse::from(row),
         "status": status
     })))
+}
+
+// ============================================================================
+// Admin SIP-0002 Ecash Wallet & Mint Management
+// ============================================================================
+
+/// Enforce Store Owner (or Global Admin) + mandatory 2FA + live non-replayed 6-digit TOTP code.
+/// Returns `(actor_user_id, matched_totp_step)` so the core spend routine can atomically claim the step.
+async fn verify_owner_live_totp(
+    state: &AppState,
+    session: &AdminSession,
+    store_id: &str,
+    totp_code: &str,
+) -> AppResult<(String, i64)> {
+    require_store_access(&state.db, session, store_id, StoreRole::Owner).await?;
+
+    let user = repo::get_user_by_id(&state.db, &session.user.id)
+        .await?
+        .ok_or_else(|| AppError::unauthorized("UNAUTHORIZED", "User not found"))?;
+    if user.totp_enabled == 0 {
+        return Err(AppError::forbidden(
+            "TOTP_SETUP_REQUIRED",
+            "Enable 2FA in Account Security before sending or melting funds",
+        ));
+    }
+
+    let digits = normalize_totp_code(totp_code).ok_or_else(|| {
+        AppError::bad_request(
+            "TOTP_REQUIRED",
+            "A live 6-digit authenticator code is required to send or melt funds",
+        )
+    })?;
+    let enc_secret = user
+        .totp_secret_enc
+        .as_deref()
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("totp_enabled user missing secret")))?;
+    let secret = Zeroizing::new(
+        decrypt_secret(&state.config.master_key, enc_secret).map_err(AppError::Internal)?,
+    );
+    let matched_step = verify_totp_now(&secret, &digits)
+        .ok_or_else(|| AppError::unauthorized("TOTP_INVALID", "Invalid authenticator code"))?;
+    if user
+        .totp_last_used_step
+        .is_some_and(|last| matched_step <= last)
+    {
+        return Err(AppError::unauthorized(
+            "TOTP_INVALID",
+            "Authenticator code has already been used; wait for the next 30-second code",
+        ));
+    }
+
+    Ok((user.id, matched_step))
+}
+
+fn extract_totp_code<'a>(body_code: Option<&'a str>, headers: &'a HeaderMap) -> &'a str {
+    if let Some(code) = body_code {
+        if !code.trim().is_empty() {
+            return code;
+        }
+    }
+    headers
+        .get("x-totp-code")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+}
+
+/// Enforce Store Owner (or Global Admin), AND when the caller has TOTP 2FA enabled, require and
+/// atomically claim a live non-replayed 6-digit TOTP code (supplied via JSON `totp_code` or
+/// `X-TOTP-Code` header). When 2FA is not yet enabled, allows onboarding mutations without TOTP.
+async fn verify_owner_optional_live_totp(
+    state: &AppState,
+    session: &AdminSession,
+    store_id: &str,
+    headers: &HeaderMap,
+    body_totp_code: Option<&str>,
+    ip: IpAddr,
+) -> AppResult<()> {
+    require_store_access(&state.db, session, store_id, StoreRole::Owner).await?;
+    let user = repo::get_user_by_id(&state.db, &session.user.id)
+        .await?
+        .ok_or_else(|| AppError::unauthorized("UNAUTHORIZED", "User not found"))?;
+    if user.totp_enabled == 0 {
+        return Ok(());
+    }
+
+    state.rate_limiters.totp.check(ip)?;
+    let raw_code = extract_totp_code(body_totp_code, headers);
+    let digits = normalize_totp_code(raw_code).ok_or_else(|| {
+        AppError::bad_request(
+            "TOTP_REQUIRED",
+            "A live 6-digit authenticator code is required because 2FA is enabled on your account",
+        )
+    })?;
+    let enc_secret = user
+        .totp_secret_enc
+        .as_deref()
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("totp_enabled user missing secret")))?;
+    let secret = Zeroizing::new(
+        decrypt_secret(&state.config.master_key, enc_secret).map_err(AppError::Internal)?,
+    );
+    let matched_step = verify_totp_now(&secret, &digits)
+        .ok_or_else(|| AppError::unauthorized("TOTP_INVALID", "Invalid authenticator code"))?;
+    if user
+        .totp_last_used_step
+        .is_some_and(|last| matched_step <= last)
+    {
+        return Err(AppError::unauthorized(
+            "TOTP_INVALID",
+            "Authenticator code has already been used; wait for the next 30-second code",
+        ));
+    }
+    let claimed = repo::claim_totp_step_atomic(&state.db, &user.id, matched_step).await?;
+    if !claimed {
+        return Err(AppError::unauthorized(
+            "TOTP_INVALID",
+            "Authenticator code has already been used; wait for the next 30-second code",
+        ));
+    }
+    Ok(())
+}
+
+pub async fn get_ecash_overview(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+) -> AppResult<Json<EcashWalletOverview>> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Viewer).await?;
+    let is_owner = require_store_access(&state.db, &session, &store_id, StoreRole::Owner)
+        .await
+        .is_ok();
+    let user = repo::get_user_by_id(&state.db, &session.user.id)
+        .await?
+        .ok_or_else(|| AppError::unauthorized("UNAUTHORIZED", "User not found"))?;
+    let network = state.scruple.current_network().await;
+
+    let overview = core_ecash::get_ecash_wallet_overview(
+        &state.db,
+        state.ecash.as_ref(),
+        network,
+        state.config.default_mint_url(),
+        state.config.default_mint_urls.clone(),
+        &store_id,
+        is_owner,
+        user.totp_enabled != 0,
+    )
+    .await?;
+
+    Ok(Json(overview))
+}
+
+#[derive(Default, Deserialize)]
+pub struct EcashInitRequest {
+    pub mnemonic: Option<String>,
+    pub totp_code: Option<String>,
+}
+
+impl fmt::Debug for EcashInitRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EcashInitRequest")
+            .field("mnemonic", &self.mnemonic.as_ref().map(|_| "[REDACTED]"))
+            .field("totp_code", &self.totp_code.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+pub async fn init_ecash_wallet(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+    body: Option<Json<EcashInitRequest>>,
+) -> AppResult<(StatusCode, HeaderMap, Json<EcashInitResponse>)> {
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let is_import = req
+        .mnemonic
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if is_import {
+        verify_owner_optional_live_totp(
+            &state,
+            &session,
+            &store_id,
+            &headers,
+            req.totp_code.as_deref(),
+            ip,
+        )
+        .await?;
+    } else {
+        require_store_access(&state.db, &session, &store_id, StoreRole::Owner).await?;
+    }
+
+    let network = state.scruple.current_network().await;
+    let ip_str = ip.to_string();
+
+    let resp = core_ecash::init_store_ecash_wallet(
+        &state.db,
+        state.ecash.as_ref(),
+        network,
+        &store_id,
+        &session.user.id,
+        req.mnemonic.as_deref(),
+        Some(&ip_str),
+    )
+    .await?;
+
+    Ok((StatusCode::CREATED, no_store_headers(), Json(resp)))
+}
+
+#[derive(Deserialize)]
+pub struct EcashAddMintRequest {
+    pub urls: Vec<String>,
+    pub name: Option<String>,
+    pub soft_balance_cap_grains: Option<u64>,
+    pub make_primary: Option<bool>,
+    pub totp_code: Option<String>,
+}
+
+impl fmt::Debug for EcashAddMintRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EcashAddMintRequest")
+            .field("urls", &self.urls)
+            .field("name", &self.name)
+            .field("soft_balance_cap_grains", &self.soft_balance_cap_grains)
+            .field("make_primary", &self.make_primary)
+            .field("totp_code", &self.totp_code.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+pub async fn add_ecash_mint(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+    Json(req): Json<EcashAddMintRequest>,
+) -> AppResult<(StatusCode, HeaderMap, Json<EcashAddMintResponse>)> {
+    verify_owner_optional_live_totp(
+        &state,
+        &session,
+        &store_id,
+        &headers,
+        req.totp_code.as_deref(),
+        ip,
+    )
+    .await?;
+    let network = state.scruple.current_network().await;
+    let ip_str = ip.to_string();
+
+    let resp = core_ecash::add_store_ecash_mint(
+        &state.db,
+        state.ecash.as_ref(),
+        network,
+        state.config.allow_local_mints,
+        &store_id,
+        Some(&session.user.id),
+        &req.urls,
+        req.name.as_deref(),
+        req.soft_balance_cap_grains,
+        req.make_primary.unwrap_or(false),
+        Some(&ip_str),
+    )
+    .await?;
+
+    Ok((StatusCode::CREATED, no_store_headers(), Json(resp)))
+}
+
+#[derive(Deserialize)]
+pub struct EcashUpdateMintRequest {
+    pub name: Option<String>,
+    pub enabled: Option<bool>,
+    pub is_primary: Option<bool>,
+    pub soft_balance_cap_grains: Option<u64>,
+    pub totp_code: Option<String>,
+}
+
+impl fmt::Debug for EcashUpdateMintRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EcashUpdateMintRequest")
+            .field("name", &self.name)
+            .field("enabled", &self.enabled)
+            .field("is_primary", &self.is_primary)
+            .field("soft_balance_cap_grains", &self.soft_balance_cap_grains)
+            .field("totp_code", &self.totp_code.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+pub async fn update_ecash_mint(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    session: AdminSession,
+    Path((store_id, federation_id)): Path<(String, String)>,
+    Json(req): Json<EcashUpdateMintRequest>,
+) -> AppResult<Json<EcashMintResponse>> {
+    verify_owner_optional_live_totp(
+        &state,
+        &session,
+        &store_id,
+        &headers,
+        req.totp_code.as_deref(),
+        ip,
+    )
+    .await?;
+    let network = state.scruple.current_network().await;
+    let ip_str = ip.to_string();
+
+    let resp = core_ecash::update_store_ecash_mint(
+        &state.db,
+        state.ecash.as_ref(),
+        network,
+        &store_id,
+        &session.user.id,
+        &federation_id,
+        req.name.as_deref(),
+        req.enabled,
+        req.is_primary,
+        req.soft_balance_cap_grains,
+        Some(&ip_str),
+    )
+    .await?;
+
+    Ok(Json(resp))
+}
+
+pub async fn delete_ecash_mint(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    session: AdminSession,
+    Path((store_id, federation_id)): Path<(String, String)>,
+) -> AppResult<Json<EcashDeleteMintResponse>> {
+    verify_owner_optional_live_totp(&state, &session, &store_id, &headers, None, ip).await?;
+    let network = state.scruple.current_network().await;
+    let ip_str = ip.to_string();
+
+    let resp = core_ecash::delete_store_ecash_mint(
+        &state.db,
+        state.ecash.as_ref(),
+        network,
+        &store_id,
+        &session.user.id,
+        &federation_id,
+        Some(&ip_str),
+    )
+    .await?;
+
+    Ok(Json(resp))
+}
+
+pub async fn sync_ecash_mint(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path((store_id, federation_id)): Path<(String, String)>,
+) -> AppResult<Json<EcashMintResponse>> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Manager).await?;
+    let network = state.scruple.current_network().await;
+
+    let resp = core_ecash::sync_store_ecash_mint(
+        &state.db,
+        state.ecash.as_ref(),
+        network,
+        &store_id,
+        &federation_id,
+    )
+    .await?;
+
+    Ok(Json(resp))
+}
+
+#[derive(Deserialize)]
+pub struct EcashReceiveRequest {
+    pub token: String,
+}
+
+impl fmt::Debug for EcashReceiveRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EcashReceiveRequest")
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+pub async fn receive_ecash(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+    Json(req): Json<EcashReceiveRequest>,
+) -> AppResult<Json<EcashReceiveResponse>> {
+    state.rate_limiters.ecash_admin.check(ip)?;
+    require_store_access(&state.db, &session, &store_id, StoreRole::Manager).await?;
+    let network = state.scruple.current_network().await;
+    let ip_str = ip.to_string();
+
+    let resp = core_ecash::admin_receive_ecash(
+        &state.db,
+        state.ecash.as_ref(),
+        network,
+        &store_id,
+        &session.user.id,
+        &req.token,
+        Some(&ip_str),
+    )
+    .await?;
+
+    Ok(Json(resp))
+}
+
+#[derive(Deserialize)]
+pub struct EcashSendRequest {
+    pub federation_id: String,
+    pub amount_grains: u64,
+    pub memo: Option<String>,
+    #[serde(default)]
+    pub totp_code: String,
+}
+
+impl fmt::Debug for EcashSendRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EcashSendRequest")
+            .field("federation_id", &self.federation_id)
+            .field("amount_grains", &self.amount_grains)
+            .field("memo", &self.memo)
+            .field("totp_code", &"[REDACTED]")
+            .finish()
+    }
+}
+
+pub async fn send_ecash(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+    Json(req): Json<EcashSendRequest>,
+) -> AppResult<(StatusCode, HeaderMap, Json<EcashSendResponse>)> {
+    state.rate_limiters.totp.check(ip)?;
+    let (actor_user_id, matched_step) =
+        verify_owner_live_totp(&state, &session, &store_id, &req.totp_code).await?;
+    let network = state.scruple.current_network().await;
+    let ip_str = ip.to_string();
+
+    let resp = core_ecash::admin_send_ecash(
+        &state.db,
+        state.ecash.as_ref(),
+        &state.store_locks,
+        network,
+        &store_id,
+        &actor_user_id,
+        matched_step,
+        &req.federation_id,
+        req.amount_grains,
+        req.memo.as_deref(),
+        Some(&ip_str),
+    )
+    .await?;
+
+    Ok((StatusCode::CREATED, no_store_headers(), Json(resp)))
+}
+
+#[derive(Deserialize)]
+pub struct EcashMeltRequest {
+    pub federation_id: String,
+    pub address: String,
+    pub amount_grains: u64,
+    #[serde(default)]
+    pub speed: EcashMeltSpeed,
+    #[serde(default)]
+    pub totp_code: String,
+}
+
+impl fmt::Debug for EcashMeltRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EcashMeltRequest")
+            .field("federation_id", &self.federation_id)
+            .field("address", &self.address)
+            .field("amount_grains", &self.amount_grains)
+            .field("speed", &self.speed)
+            .field("totp_code", &"[REDACTED]")
+            .finish()
+    }
+}
+
+pub async fn melt_ecash(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+    Json(req): Json<EcashMeltRequest>,
+) -> AppResult<(StatusCode, Json<EcashMeltResponse>)> {
+    state.rate_limiters.totp.check(ip)?;
+    let (actor_user_id, matched_step) =
+        verify_owner_live_totp(&state, &session, &store_id, &req.totp_code).await?;
+    let network = state.scruple.current_network().await;
+    let ip_str = ip.to_string();
+
+    let resp = core_ecash::admin_melt_ecash(
+        &state.db,
+        state.ecash.as_ref(),
+        &state.store_locks,
+        network,
+        &store_id,
+        &actor_user_id,
+        matched_step,
+        &req.federation_id,
+        &req.address,
+        req.amount_grains,
+        req.speed,
+        Some(&ip_str),
+    )
+    .await?;
+
+    Ok((StatusCode::CREATED, Json(resp)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EcashMintQuoteRequest {
+    pub federation_id: String,
+    pub amount_grains: u64,
+}
+
+pub async fn create_ecash_mint_quote(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+    Json(req): Json<EcashMintQuoteRequest>,
+) -> AppResult<(StatusCode, Json<EcashMintQuoteResponse>)> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Owner).await?;
+    let network = state.scruple.current_network().await;
+
+    let resp = core_ecash::admin_mint_quote(
+        &state.db,
+        state.ecash.as_ref(),
+        network,
+        &store_id,
+        &req.federation_id,
+        req.amount_grains,
+    )
+    .await?;
+
+    Ok((StatusCode::CREATED, Json(resp)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EcashMintClaimRequest {
+    pub federation_id: String,
+    pub quote_id: String,
+}
+
+pub async fn claim_ecash_mint(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+    Json(req): Json<EcashMintClaimRequest>,
+) -> AppResult<Json<EcashMintClaimResponse>> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Owner).await?;
+    let network = state.scruple.current_network().await;
+
+    let resp = core_ecash::admin_mint_claim(
+        &state.db,
+        state.ecash.as_ref(),
+        network,
+        &store_id,
+        &req.federation_id,
+        &req.quote_id,
+    )
+    .await?;
+
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EcashFederationActionRequest {
+    pub federation_id: String,
+}
+
+pub async fn consolidate_ecash(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+    Json(req): Json<EcashFederationActionRequest>,
+) -> AppResult<Json<EcashConsolidateResponse>> {
+    state.rate_limiters.ecash_admin.check(ip)?;
+    require_store_access(&state.db, &session, &store_id, StoreRole::Owner).await?;
+    let network = state.scruple.current_network().await;
+    let ip_str = ip.to_string();
+
+    let resp = core_ecash::admin_consolidate_ecash(
+        &state.db,
+        state.ecash.as_ref(),
+        &state.store_locks,
+        network,
+        &store_id,
+        &session.user.id,
+        &req.federation_id,
+        Some(&ip_str),
+    )
+    .await?;
+
+    Ok(Json(resp))
+}
+
+pub async fn migrate_ecash(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+    Json(req): Json<EcashFederationActionRequest>,
+) -> AppResult<Json<EcashMigrateResponse>> {
+    state.rate_limiters.ecash_admin.check(ip)?;
+    require_store_access(&state.db, &session, &store_id, StoreRole::Owner).await?;
+    let network = state.scruple.current_network().await;
+    let ip_str = ip.to_string();
+
+    let resp = core_ecash::admin_migrate_ecash(
+        &state.db,
+        state.ecash.as_ref(),
+        &state.store_locks,
+        network,
+        &store_id,
+        &session.user.id,
+        &req.federation_id,
+        Some(&ip_str),
+    )
+    .await?;
+
+    Ok(Json(resp))
+}
+
+pub async fn list_ecash_transactions(
+    State(state): State<AppState>,
+    session: AdminSession,
+    Path(store_id): Path<String>,
+) -> AppResult<Json<EcashTransactionsListResponse>> {
+    require_store_access(&state.db, &session, &store_id, StoreRole::Viewer).await?;
+    let resp = core_ecash::list_store_ecash_transactions(&state.db, &store_id, 200).await?;
+    Ok(Json(resp))
 }

@@ -9,8 +9,10 @@ use sqlx::SqlitePool;
 use crate::config::AppConfig;
 use crate::core::dto::{build_checkout_response, build_invoice_response};
 use crate::core::events::CheckoutEventBus;
+use crate::core::wallet::InvoiceLocks;
 use crate::db::models::{InvoiceRow, StoreRow};
 use crate::db::repo::{self, InvoiceStateUpdate};
+use crate::ecash::EcashGateway;
 use crate::error::AppResult;
 use crate::traits::ScrupleGateway;
 use crate::types::{AddressHistoryItem, InvoiceStatus};
@@ -22,8 +24,10 @@ pub struct PaymentWatcher {
     db: SqlitePool,
     config: Arc<AppConfig>,
     scruple: Arc<dyn ScrupleGateway>,
+    ecash: Option<Arc<dyn EcashGateway>>,
     event_bus: CheckoutEventBus,
     webhooks: WebhookDispatcher,
+    invoice_locks: InvoiceLocks,
 }
 
 impl PaymentWatcher {
@@ -38,13 +42,25 @@ impl PaymentWatcher {
             db,
             config,
             scruple,
+            ecash: None,
             event_bus,
             webhooks,
+            invoice_locks: InvoiceLocks::default(),
         }
     }
 
-    /// Execute one full polling cycle across all active & late-grace-window invoices
-    /// plus pending outgoing hot-wallet broadcasts.
+    pub fn with_ecash(mut self, ecash: Arc<dyn EcashGateway>) -> Self {
+        self.ecash = Some(ecash);
+        self
+    }
+
+    pub fn with_invoice_locks(mut self, invoice_locks: InvoiceLocks) -> Self {
+        self.invoice_locks = invoice_locks;
+        self
+    }
+
+    /// Execute one full polling cycle across all active & late-grace-window invoices,
+    /// pending outgoing hot-wallet broadcasts, and pending ecash L1 melts.
     /// Publicly exposed so integration tests can drive watcher transitions deterministically.
     pub async fn tick(&self) -> AppResult<()> {
         let watchable = repo::list_watchable_invoices(&self.db).await?;
@@ -52,6 +68,7 @@ impl PaymentWatcher {
             self.reconcile_invoices(watchable).await?;
         }
         self.reconcile_pending_broadcasts().await?;
+        self.reconcile_pending_ecash_melts().await?;
         Ok(())
     }
 
@@ -66,36 +83,45 @@ impl PaymentWatcher {
             }
         }
 
-        // Collect unique payment_addr_hash values and query node RPC once for the batch.
+        // Collect unique payment_addr_hash values (skipping ecash-only invoices with NULL address).
         let mut unique_hashes: Vec<String> = Vec::new();
         let mut seen_hash = HashSet::new();
         for inv in &watchable {
-            if seen_hash.insert(inv.payment_addr_hash.clone()) {
-                unique_hashes.push(inv.payment_addr_hash.clone());
+            if let Some(ref hash) = inv.payment_addr_hash {
+                if seen_hash.insert(hash.clone()) {
+                    unique_hashes.push(hash.clone());
+                }
             }
         }
 
-        let history_res = self.scruple.address_history(&unique_hashes, true).await;
-        let (history_ok, history_items) = match history_res {
-            Ok(items) => (true, items),
-            Err(err) => {
-                tracing::warn!(error = %err, "scruple address_history poll failed; running expiry checks only");
-                (false, Vec::new())
+        let (history_ok, history_items) = if unique_hashes.is_empty() {
+            (false, Vec::new())
+        } else {
+            match self.scruple.address_history(&unique_hashes, true).await {
+                Ok(items) => (true, items),
+                Err(err) => {
+                    tracing::warn!(error = %err, "scruple address_history poll failed; running expiry checks only");
+                    (false, Vec::new())
+                }
             }
         };
 
-        let dsproof_txids: HashSet<String> = match self.scruple.dsproofs().await {
-            Ok(proofs) => {
-                let mut set = HashSet::with_capacity(proofs.len() * 2);
-                for p in proofs {
-                    set.insert(p.original_txid);
-                    set.insert(p.conflicting_txid);
+        let dsproof_txids: HashSet<String> = if unique_hashes.is_empty() {
+            HashSet::new()
+        } else {
+            match self.scruple.dsproofs().await {
+                Ok(proofs) => {
+                    let mut set = HashSet::with_capacity(proofs.len() * 2);
+                    for p in proofs {
+                        set.insert(p.original_txid);
+                        set.insert(p.conflicting_txid);
+                    }
+                    set
                 }
-                set
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "scruple dsproofs poll failed");
-                HashSet::new()
+                Err(err) => {
+                    tracing::warn!(error = %err, "scruple dsproofs poll failed");
+                    HashSet::new()
+                }
             }
         };
 
@@ -124,11 +150,26 @@ impl PaymentWatcher {
                 continue;
             };
 
+            let Some(ref inv_addr_hash) = invoice.payment_addr_hash else {
+                // Ecash-only invoice (no on-chain address): handle clean expiry when past `expires_at`.
+                if let Err(err) = self
+                    .reconcile_ecash_only_expiry(&invoice, store, network)
+                    .await
+                {
+                    tracing::error!(
+                        invoice_id = %invoice.id,
+                        error = %err,
+                        "failed to reconcile ecash-only invoice expiry"
+                    );
+                }
+                continue;
+            };
+
             let is_static = store.wallet_mode == "static_address"
                 && store
                     .static_addr_hash
                     .as_deref()
-                    .map(|h| h.eq_ignore_ascii_case(&invoice.payment_addr_hash))
+                    .map(|h| h.eq_ignore_ascii_case(inv_addr_hash))
                     .unwrap_or(false);
 
             // Expired invoices on shared static addresses are not monitored for late payments
@@ -137,7 +178,7 @@ impl PaymentWatcher {
                 continue;
             }
 
-            let addr_key = invoice.payment_addr_hash.to_ascii_lowercase();
+            let addr_key = inv_addr_hash.to_ascii_lowercase();
             let txs = history_by_addr
                 .get(&addr_key)
                 .map(Vec::as_slice)
@@ -173,6 +214,133 @@ impl PaymentWatcher {
             }
         }
 
+        Ok(())
+    }
+
+    async fn reconcile_ecash_only_expiry(
+        &self,
+        invoice: &InvoiceRow,
+        store: &StoreRow,
+        network: crate::types::ScrupleNetwork,
+    ) -> AppResult<()> {
+        if invoice.status != "new" {
+            return Ok(());
+        }
+        let is_expired_time = repo::parse_rfc3339(&invoice.expires_at)
+            .map(|exp| Utc::now() >= exp)
+            .unwrap_or(false);
+        if !is_expired_time {
+            return Ok(());
+        }
+
+        // Acquire shared per-invoice lock so we never expire an invoice mid-ecash-swap.
+        let _inv_guard = self.invoice_locks.lock_invoice(&invoice.id).await;
+        let Some(fresh) = repo::get_invoice_by_id(&self.db, &invoice.id).await? else {
+            return Ok(());
+        };
+        if fresh.status != "new" {
+            return Ok(());
+        }
+
+        let Some(updated) = repo::update_invoice_state(
+            &self.db,
+            &fresh.id,
+            InvoiceStateUpdate {
+                received_grains: fresh.received_grains,
+                confirmed_grains: fresh.confirmed_grains,
+                status: InvoiceStatus::Expired.as_str(),
+                status_reason: fresh.status_reason.as_deref(),
+                double_spend_detected: fresh.double_spend_detected != 0,
+                paid_at: fresh.paid_at.as_deref(),
+                settled_at: fresh.settled_at.as_deref(),
+                paid_method: None,
+            },
+        )
+        .await?
+        else {
+            // Invoice was concurrently settled (e.g. via instant ecash checkout); do not overwrite or emit expired event.
+            return Ok(());
+        };
+
+        let ecash_payments = repo::list_invoice_ecash_payments(&self.db, &updated.id).await?;
+        let enabled_mints = repo::list_enabled_store_ecash_mints(&self.db, &store.id).await?;
+        let checkout_snapshot = build_checkout_response(
+            &updated,
+            store,
+            &[],
+            &ecash_payments,
+            &enabled_mints,
+            network,
+        );
+        self.event_bus.publish(checkout_snapshot);
+
+        let invoice_resp = build_invoice_response(
+            &updated,
+            Vec::new(),
+            ecash_payments,
+            &enabled_mints,
+            &self.config.public_url,
+        );
+        let event_name = InvoiceStatus::Expired.webhook_event_name();
+        if let Err(err) = self
+            .webhooks
+            .enqueue_event(
+                &store.id,
+                Some(&updated.id),
+                event_name,
+                json!({ "invoice": invoice_resp }),
+            )
+            .await
+        {
+            tracing::warn!(
+                invoice_id = %updated.id,
+                event = event_name,
+                error = %err,
+                "failed to enqueue webhook on ecash-only invoice expiry"
+            );
+        }
+
+        Ok(())
+    }
+
+    async fn reconcile_pending_ecash_melts(&self) -> AppResult<()> {
+        let Some(ref ecash) = self.ecash else {
+            return Ok(());
+        };
+        let pending = repo::list_pending_ecash_melts(&self.db).await?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let network = self.scruple.current_network().await;
+        for row in pending {
+            let Some(ref quote_id) = row.quote_id else {
+                continue;
+            };
+            match ecash
+                .poll_melt(&row.store_id, network, &row.federation_id, quote_id)
+                .await
+            {
+                Ok(poll) => {
+                    if poll.status != row.status || poll.l1_txid != row.l1_txid {
+                        let _ = repo::update_ecash_transaction_status(
+                            &self.db,
+                            &row.id,
+                            &poll.status,
+                            poll.l1_txid.as_deref(),
+                        )
+                        .await;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        store_id = %row.store_id,
+                        quote_id = %quote_id,
+                        error = %err,
+                        "failed to poll pending ecash melt"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
@@ -265,6 +433,17 @@ impl PaymentWatcher {
         mut bound_outputs: Option<&mut HashMap<(String, i64), String>>,
         network: crate::types::ScrupleNetwork,
     ) -> AppResult<()> {
+        // Acquire shared per-invoice lock so on-chain reconciliation / expiry cannot race
+        // with an in-flight instant ecash checkout redemption on this invoice.
+        let _inv_guard = self.invoice_locks.lock_invoice(&invoice.id).await;
+        let Some(fresh_invoice) = repo::get_invoice_by_id(&self.db, &invoice.id).await? else {
+            return Ok(());
+        };
+        let invoice = &fresh_invoice;
+        if invoice.status == "settled" || invoice.status == "invalid" {
+            return Ok(());
+        }
+
         let existing_payments = repo::list_invoice_payments(&self.db, &invoice.id).await?;
         let existing_sig: Vec<(String, i64, i64, i64)> = existing_payments
             .iter()
@@ -289,11 +468,12 @@ impl PaymentWatcher {
         let mut seen_current_outputs: HashSet<(String, i64)> = HashSet::new();
 
         if history_ok {
+            let inv_hash = invoice.payment_addr_hash.as_deref().unwrap_or("");
             for tx in txs {
                 let matching_outs: Vec<_> = tx
                     .wallet_outputs
                     .iter()
-                    .filter(|o| o.addr_hash.eq_ignore_ascii_case(&invoice.payment_addr_hash))
+                    .filter(|o| o.addr_hash.eq_ignore_ascii_case(inv_hash))
                     .collect();
                 if matching_outs.is_empty() {
                     continue;
@@ -529,7 +709,13 @@ impl PaymentWatcher {
             return Ok(());
         }
 
-        let updated = repo::update_invoice_state(
+        let paid_method = if new_status == InvoiceStatus::Settled {
+            Some("onchain")
+        } else {
+            None
+        };
+
+        let Some(updated) = repo::update_invoice_state(
             &self.db,
             &invoice.id,
             InvoiceStateUpdate {
@@ -540,15 +726,36 @@ impl PaymentWatcher {
                 double_spend_detected,
                 paid_at: paid_at.as_deref(),
                 settled_at: settled_at.as_deref(),
+                paid_method,
             },
         )
-        .await?;
+        .await?
+        else {
+            // Invoice was concurrently settled (e.g. via instant ecash checkout); do not overwrite or emit stale event.
+            return Ok(());
+        };
 
-        let checkout_snapshot = build_checkout_response(&updated, store, &payments, network);
+        let ecash_payments = repo::list_invoice_ecash_payments(&self.db, &updated.id).await?;
+        let enabled_mints = repo::list_enabled_store_ecash_mints(&self.db, &store.id).await?;
+
+        let checkout_snapshot = build_checkout_response(
+            &updated,
+            store,
+            &payments,
+            &ecash_payments,
+            &enabled_mints,
+            network,
+        );
         self.event_bus.publish(checkout_snapshot);
 
         if status_changed {
-            let invoice_resp = build_invoice_response(&updated, payments, &self.config.public_url);
+            let invoice_resp = build_invoice_response(
+                &updated,
+                payments,
+                ecash_payments,
+                &enabled_mints,
+                &self.config.public_url,
+            );
             let event_name = new_status.webhook_event_name();
             if let Err(err) = self
                 .webhooks

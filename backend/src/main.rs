@@ -13,6 +13,7 @@ use scruplepay::auth::crypto::{decrypt_secret, encrypt_secret};
 use scruplepay::config::AppConfig;
 use scruplepay::core::watcher::PaymentWatcher;
 use scruplepay::db::{init_pool, repo};
+use scruplepay::ecash::ScrupleEcashService;
 use scruplepay::scruple::build_gateway;
 use scruplepay::types::{NodeConnectionConfig, NodeMode, ScrupleNetwork};
 
@@ -29,19 +30,33 @@ async fn main() -> Result<()> {
     let db = init_pool(&config.database_url).await?;
 
     let node_cfg = load_or_seed_node_config(&db, &config).await?;
+    let active_network = node_cfg.network;
     let scruple = build_gateway(node_cfg);
 
-    let state = AppState::new(config.clone(), db.clone(), scruple.clone());
+    let ecash_service = Arc::new(ScrupleEcashService::new(
+        config.data_dir.clone(),
+        config.master_key,
+        config.allow_local_mints,
+    ));
+
+    let state = AppState::with_ecash(
+        config.clone(),
+        db.clone(),
+        scruple.clone(),
+        ecash_service.clone(),
+    );
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-    // Background payment watcher
+    // Background payment watcher (on-chain + ecash expiry + pending ecash melts)
     let watcher = PaymentWatcher::new(
         db.clone(),
         config.clone(),
         scruple,
         state.event_bus.clone(),
         state.webhooks.clone(),
-    );
+    )
+    .with_ecash(ecash_service.clone())
+    .with_invoice_locks(state.invoice_locks.clone());
     tokio::spawn(watcher.run_loop(shutdown_rx.clone()));
 
     // Background webhook retry worker
@@ -74,6 +89,15 @@ async fn main() -> Result<()> {
         public_url = %config.public_url,
         "ScruplePay listening"
     );
+
+    // Run startup ecash WAL recovery asynchronously AFTER server bind so a slow/unreachable
+    // mint or large WAL can never block port binding or health checks.
+    let recovery_service = ecash_service;
+    tokio::spawn(async move {
+        recovery_service
+            .recover_all_existing_wallets(active_network)
+            .await;
+    });
 
     axum::serve(
         listener,

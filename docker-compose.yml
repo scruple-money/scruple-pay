@@ -52,6 +52,8 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       scruple-node:
         condition: service_healthy
@@ -70,6 +72,11 @@ services:
       SCRUPLE_NETWORK: ${SCRUPLE_NETWORK:-mainnet}
       SCRUPLE_RPC_URL: http://scruple-node:${SCRUPLE_RPC_PORT:-18332}
       SCRUPLE_RPC_COOKIE_PATH: /cookie/.cookie
+      # Optional SIP-0002 `scruple-mint` default guardian URL(s) for ecash (default payment rail).
+      # For a `scruple-mint` running on the Docker host, use http://host.docker.internal:<port>.
+      SCRUPLE_MINT_URL: ${SCRUPLE_MINT_URL:-}
+      SCRUPLE_MINT_URLS: ${SCRUPLE_MINT_URLS:-}
+      SCRUPLE_MINT_ALLOW_LOCAL: ${SCRUPLE_MINT_ALLOW_LOCAL:-}
       RUST_LOG: ${RUST_LOG:-scruplepay=info,tower_http=info}
     ports:
       - "${SCRUPLEPAY_BIND_HOST:-0.0.0.0}:${SCRUPLEPAY_BIND_PORT:-8080}:8080"

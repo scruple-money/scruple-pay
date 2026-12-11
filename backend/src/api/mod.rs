@@ -25,7 +25,8 @@ use tower_http::trace::TraceLayer;
 use crate::auth::rate_limit::RateLimiters;
 use crate::config::AppConfig;
 use crate::core::events::CheckoutEventBus;
-use crate::core::wallet::StoreLocks;
+use crate::core::wallet::{InvoiceLocks, StoreLocks};
+use crate::ecash::{EcashGateway, ScrupleEcashService};
 use crate::mcp;
 use crate::traits::ScrupleGateway;
 use crate::webhooks::dispatcher::WebhookDispatcher;
@@ -37,23 +38,41 @@ pub struct AppState {
     pub config: Arc<AppConfig>,
     pub db: SqlitePool,
     pub scruple: Arc<dyn ScrupleGateway>,
+    pub ecash: Arc<dyn EcashGateway>,
     pub event_bus: CheckoutEventBus,
     pub webhooks: WebhookDispatcher,
     pub rate_limiters: RateLimiters,
     pub store_locks: StoreLocks,
+    pub invoice_locks: InvoiceLocks,
 }
 
 impl AppState {
     pub fn new(config: Arc<AppConfig>, db: SqlitePool, scruple: Arc<dyn ScrupleGateway>) -> Self {
+        let ecash: Arc<dyn EcashGateway> = Arc::new(ScrupleEcashService::new(
+            config.data_dir.clone(),
+            config.master_key,
+            config.allow_local_mints,
+        ));
+        Self::with_ecash(config, db, scruple, ecash)
+    }
+
+    pub fn with_ecash(
+        config: Arc<AppConfig>,
+        db: SqlitePool,
+        scruple: Arc<dyn ScrupleGateway>,
+        ecash: Arc<dyn EcashGateway>,
+    ) -> Self {
         let webhooks = WebhookDispatcher::new(db.clone(), config.clone());
         Self {
             config,
             db,
             scruple,
+            ecash,
             event_bus: CheckoutEventBus::default(),
             webhooks,
             rate_limiters: RateLimiters::default(),
             store_locks: StoreLocks::default(),
+            invoice_locks: InvoiceLocks::default(),
         }
     }
 }
@@ -69,6 +88,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/docs", get(public::api_docs_html))
         // Public Hosted Checkout API & SSE
         .route("/api/v1/checkout/{invoice_id}", get(public::get_checkout))
+        .route(
+            "/api/v1/checkout/{invoice_id}/ecash",
+            post(public::pay_checkout_ecash),
+        )
         .route(
             "/api/v1/checkout/{invoice_id}/events",
             get(public::checkout_events_sse),
@@ -216,6 +239,59 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/admin/stores/{store_id}/wallet/send",
             post(admin::send_wallet_funds),
+        )
+        // Admin SIP-0002 Ecash Wallet & Mint Management
+        .route(
+            "/api/admin/stores/{store_id}/ecash",
+            get(admin::get_ecash_overview),
+        )
+        .route(
+            "/api/admin/stores/{store_id}/ecash/init",
+            post(admin::init_ecash_wallet),
+        )
+        .route(
+            "/api/admin/stores/{store_id}/ecash/mints",
+            post(admin::add_ecash_mint),
+        )
+        .route(
+            "/api/admin/stores/{store_id}/ecash/mints/{federation_id}",
+            patch(admin::update_ecash_mint).delete(admin::delete_ecash_mint),
+        )
+        .route(
+            "/api/admin/stores/{store_id}/ecash/mints/{federation_id}/sync",
+            post(admin::sync_ecash_mint),
+        )
+        .route(
+            "/api/admin/stores/{store_id}/ecash/receive",
+            post(admin::receive_ecash),
+        )
+        .route(
+            "/api/admin/stores/{store_id}/ecash/send",
+            post(admin::send_ecash),
+        )
+        .route(
+            "/api/admin/stores/{store_id}/ecash/melt",
+            post(admin::melt_ecash),
+        )
+        .route(
+            "/api/admin/stores/{store_id}/ecash/mint-quote",
+            post(admin::create_ecash_mint_quote),
+        )
+        .route(
+            "/api/admin/stores/{store_id}/ecash/mint-claim",
+            post(admin::claim_ecash_mint),
+        )
+        .route(
+            "/api/admin/stores/{store_id}/ecash/consolidate",
+            post(admin::consolidate_ecash),
+        )
+        .route(
+            "/api/admin/stores/{store_id}/ecash/migrate",
+            post(admin::migrate_ecash),
+        )
+        .route(
+            "/api/admin/stores/{store_id}/ecash/transactions",
+            get(admin::list_ecash_transactions),
         )
         // Admin API Keys
         .route(

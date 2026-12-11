@@ -208,7 +208,7 @@
         if (err.code === 'TOTP_SETUP_REQUIRED') {
           auth.setTotpEnabled(false);
           sendError = '2FA must be enabled on your account before sending coins.';
-        } else if (err.code === 'TOTP_INVALID') {
+        } else if (err.code === 'TOTP_INVALID' || err.code === 'INVALID_TOTP') {
           sendError = 'Invalid or already-used 6-digit authenticator code. Wait for the next code and try again.';
         } else {
           sendError = err.message;

@@ -6,6 +6,30 @@ import type {
   BootstrapStatus,
   CheckoutInvoice,
   CreatedApiKey,
+  CreateInvoiceRequest,
+  CreateStoreRequest,
+  EcashAddMintRequest,
+  EcashAddMintResponse,
+  EcashConsolidateResponse,
+  EcashDeleteMintResponse,
+  EcashInitRequest,
+  EcashInitResponse,
+  EcashMeltRequest,
+  EcashMeltResponse,
+  EcashMigrateResponse,
+  EcashMintClaimRequest,
+  EcashMintClaimResponse,
+  EcashMintQuoteRequest,
+  EcashMintQuoteResponse,
+  EcashMintResponse,
+  EcashReceiveRequest,
+  EcashReceiveResponse,
+  EcashSendRequest,
+  EcashSendResponse,
+  EcashTransactionResponse,
+  EcashTransactionsListResponse,
+  EcashUpdateMintRequest,
+  EcashWalletOverview,
   EstimateFeeRequest,
   EstimateFeeResponse,
   GlobalRole,
@@ -21,10 +45,12 @@ import type {
   NodeSettings,
   NodeStatus,
   PaginatedInvoices,
+  PayInvoiceWithEcashResponse,
   RegenerateRecoveryCodesResponse,
   ScrupleNetwork,
   SendCoinsRequest,
   SendCoinsResponse,
+  SetupRequest,
   Store,
   StoreMember,
   StoreRole,
@@ -34,6 +60,7 @@ import type {
   TwoFactorSetupResponse,
   TwoFactorStatus,
   UpdateNodeSettingsResponse,
+  UpdateStoreRequest,
   User,
   WalletBalance,
   WalletGenerateReceiveResponse,
@@ -76,10 +103,11 @@ async function request<T>(
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
   path: string,
   body?: unknown,
-  options?: { skipUnauthorizedHandler?: boolean }
+  options?: { skipUnauthorizedHandler?: boolean; headers?: Record<string, string> }
 ): Promise<T> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
+    ...(options?.headers ?? {}),
   };
 
   if (body !== undefined) {
@@ -116,6 +144,7 @@ async function request<T>(
     const errorCode = env?.error?.code || 'HTTP_ERROR';
     const isInteractiveAuthError =
       errorCode === 'TOTP_INVALID' ||
+      errorCode === 'INVALID_TOTP' ||
       errorCode === 'INVALID_CREDENTIALS' ||
       errorCode === 'AUTH_CHALLENGE_EXPIRED';
 
@@ -143,6 +172,15 @@ export const api = {
     });
   },
 
+  payInvoiceWithEcash(invoiceId: string, token: string): Promise<PayInvoiceWithEcashResponse> {
+    return request<PayInvoiceWithEcashResponse>(
+      'POST',
+      `/api/v1/checkout/${encodeURIComponent(invoiceId)}/ecash`,
+      { token },
+      { skipUnauthorizedHandler: true }
+    );
+  },
+
   // Bootstrap & Auth
   getBootstrapStatus(): Promise<BootstrapStatus> {
     return request<BootstrapStatus>('GET', '/api/admin/bootstrap-status', undefined, {
@@ -150,12 +188,7 @@ export const api = {
     });
   },
 
-  setup(payload: {
-    email: string;
-    name: string;
-    password: string;
-    store_name?: string;
-  }): Promise<AuthSessionResponse> {
+  setup(payload: SetupRequest): Promise<AuthSessionResponse> {
     return request<AuthSessionResponse>('POST', '/api/admin/setup', payload, {
       skipUnauthorizedHandler: true,
     });
@@ -217,37 +250,11 @@ export const api = {
     return res.items;
   },
 
-  createStore(payload: {
-    name: string;
-    slug?: string;
-    brand_color?: string;
-    default_expiry_secs?: number;
-    required_confirmations?: number;
-    underpayment_tolerance_grains?: number;
-    logo_url?: string | null;
-    default_redirect_url?: string | null;
-  }): Promise<Store> {
+  createStore(payload: CreateStoreRequest): Promise<Store> {
     return request<Store>('POST', '/api/admin/stores', payload);
   },
 
-  getStore(storeId: string): Promise<Store> {
-    return request<Store>('GET', `/api/admin/stores/${encodeURIComponent(storeId)}`);
-  },
-
-  updateStore(
-    storeId: string,
-    payload: {
-      name?: string;
-      slug?: string;
-      low_pool_threshold?: number;
-      default_expiry_secs?: number;
-      required_confirmations?: number;
-      underpayment_tolerance_grains?: number;
-      brand_color?: string;
-      logo_url?: string | null;
-      default_redirect_url?: string | null;
-    }
-  ): Promise<Store> {
+  updateStore(storeId: string, payload: UpdateStoreRequest): Promise<Store> {
     return request<Store>('PATCH', `/api/admin/stores/${encodeURIComponent(storeId)}`, payload);
   },
 
@@ -307,16 +314,7 @@ export const api = {
     );
   },
 
-  createInvoice(
-    storeId: string,
-    payload: {
-      amount_xsl: string;
-      order_id?: string;
-      description?: string;
-      expiry_secs?: number;
-      redirect_url?: string;
-    }
-  ): Promise<Invoice> {
+  createInvoice(storeId: string, payload: CreateInvoiceRequest): Promise<Invoice> {
     return request<Invoice>(
       'POST',
       `/api/v1/stores/${encodeURIComponent(storeId)}/invoices`,
@@ -458,6 +456,136 @@ export const api = {
       `/api/admin/stores/${encodeURIComponent(storeId)}/wallet/send`,
       payload
     );
+  },
+
+  // Ecash Wallet & Mint Management
+  getEcashOverview(storeId: string): Promise<EcashWalletOverview> {
+    return request<EcashWalletOverview>(
+      'GET',
+      `/api/admin/stores/${encodeURIComponent(storeId)}/ecash`
+    );
+  },
+
+  initEcashWallet(storeId: string, payload?: EcashInitRequest): Promise<EcashInitResponse> {
+    return request<EcashInitResponse>(
+      'POST',
+      `/api/admin/stores/${encodeURIComponent(storeId)}/ecash/init`,
+      payload ?? {}
+    );
+  },
+
+  addEcashMint(storeId: string, payload: EcashAddMintRequest): Promise<EcashAddMintResponse> {
+    return request<EcashAddMintResponse>(
+      'POST',
+      `/api/admin/stores/${encodeURIComponent(storeId)}/ecash/mints`,
+      payload
+    );
+  },
+
+  updateEcashMint(
+    storeId: string,
+    federationId: string,
+    payload: EcashUpdateMintRequest
+  ): Promise<EcashMintResponse> {
+    return request<EcashMintResponse>(
+      'PATCH',
+      `/api/admin/stores/${encodeURIComponent(storeId)}/ecash/mints/${encodeURIComponent(federationId)}`,
+      payload
+    );
+  },
+
+  deleteEcashMint(
+    storeId: string,
+    federationId: string,
+    totpCode?: string
+  ): Promise<EcashDeleteMintResponse> {
+    return request<EcashDeleteMintResponse>(
+      'DELETE',
+      `/api/admin/stores/${encodeURIComponent(storeId)}/ecash/mints/${encodeURIComponent(federationId)}`,
+      undefined,
+      totpCode ? { headers: { 'X-TOTP-Code': totpCode } } : undefined
+    );
+  },
+
+  syncEcashMint(storeId: string, federationId: string): Promise<EcashMintResponse> {
+    return request<EcashMintResponse>(
+      'POST',
+      `/api/admin/stores/${encodeURIComponent(storeId)}/ecash/mints/${encodeURIComponent(federationId)}/sync`,
+      {}
+    );
+  },
+
+  receiveEcash(storeId: string, payload: EcashReceiveRequest): Promise<EcashReceiveResponse> {
+    return request<EcashReceiveResponse>(
+      'POST',
+      `/api/admin/stores/${encodeURIComponent(storeId)}/ecash/receive`,
+      payload
+    );
+  },
+
+  sendEcash(storeId: string, payload: EcashSendRequest): Promise<EcashSendResponse> {
+    return request<EcashSendResponse>(
+      'POST',
+      `/api/admin/stores/${encodeURIComponent(storeId)}/ecash/send`,
+      payload
+    );
+  },
+
+  meltEcash(storeId: string, payload: EcashMeltRequest): Promise<EcashMeltResponse> {
+    return request<EcashMeltResponse>(
+      'POST',
+      `/api/admin/stores/${encodeURIComponent(storeId)}/ecash/melt`,
+      payload
+    );
+  },
+
+  createEcashMintQuote(
+    storeId: string,
+    payload: EcashMintQuoteRequest
+  ): Promise<EcashMintQuoteResponse> {
+    return request<EcashMintQuoteResponse>(
+      'POST',
+      `/api/admin/stores/${encodeURIComponent(storeId)}/ecash/mint-quote`,
+      payload
+    );
+  },
+
+  claimEcashMintQuote(
+    storeId: string,
+    payload: EcashMintClaimRequest
+  ): Promise<EcashMintClaimResponse> {
+    return request<EcashMintClaimResponse>(
+      'POST',
+      `/api/admin/stores/${encodeURIComponent(storeId)}/ecash/mint-claim`,
+      payload
+    );
+  },
+
+  consolidateEcashNotes(
+    storeId: string,
+    federationId: string
+  ): Promise<EcashConsolidateResponse> {
+    return request<EcashConsolidateResponse>(
+      'POST',
+      `/api/admin/stores/${encodeURIComponent(storeId)}/ecash/consolidate`,
+      { federation_id: federationId }
+    );
+  },
+
+  migrateEcashNotes(storeId: string, federationId: string): Promise<EcashMigrateResponse> {
+    return request<EcashMigrateResponse>(
+      'POST',
+      `/api/admin/stores/${encodeURIComponent(storeId)}/ecash/migrate`,
+      { federation_id: federationId }
+    );
+  },
+
+  async listEcashTransactions(storeId: string): Promise<EcashTransactionResponse[]> {
+    const res = await request<EcashTransactionsListResponse>(
+      'GET',
+      `/api/admin/stores/${encodeURIComponent(storeId)}/ecash/transactions`
+    );
+    return res.transactions;
   },
 
   // Node status & settings

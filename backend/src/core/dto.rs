@@ -5,7 +5,9 @@ use serde_json::Value;
 
 use crate::db::models::*;
 use crate::db::repo::now_rfc3339;
-use crate::types::{format_grains_as_xsl, ScrupleNetwork};
+use crate::types::{
+    format_ecash_cli_command, format_ecash_payment_uri, format_grains_as_xsl, ScrupleNetwork,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserResponse {
@@ -34,6 +36,13 @@ impl From<UserRow> for UserResponse {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct StoreEcashSummary {
+    pub mint_count: i64,
+    pub enabled_mint_count: i64,
+    pub balance_grains: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoreResponse {
     pub id: String,
@@ -51,14 +60,24 @@ pub struct StoreResponse {
     pub default_redirect_url: Option<String>,
     pub available_addresses: i64,
     pub low_pool_warning: bool,
+    pub default_payment_method: String,
+    pub ecash_enabled: bool,
+    pub onchain_enabled: bool,
+    pub ecash_mint_count: i64,
+    pub ecash_ready: bool,
+    pub ecash_balance_grains: u64,
+    pub ecash_balance_xsl: String,
     pub created_at: String,
     pub updated_at: String,
 }
 
 impl StoreResponse {
-    pub fn from_row(row: StoreRow, counts: &AddressPoolCounts) -> Self {
+    pub fn from_row(row: StoreRow, counts: &AddressPoolCounts, ecash: &StoreEcashSummary) -> Self {
         let low_pool_warning =
             row.wallet_mode == "address_pool" && counts.available <= row.low_pool_threshold;
+        let ecash_enabled = row.ecash_enabled != 0;
+        let onchain_enabled = row.onchain_enabled != 0;
+        let ecash_ready = ecash_enabled && ecash.enabled_mint_count > 0;
         Self {
             id: row.id,
             name: row.name,
@@ -75,6 +94,13 @@ impl StoreResponse {
             default_redirect_url: row.default_redirect_url,
             available_addresses: counts.available,
             low_pool_warning,
+            default_payment_method: row.default_payment_method,
+            ecash_enabled,
+            onchain_enabled,
+            ecash_mint_count: ecash.mint_count,
+            ecash_ready,
+            ecash_balance_grains: ecash.balance_grains,
+            ecash_balance_xsl: format_grains_as_xsl(ecash.balance_grains),
             created_at: row.created_at,
             updated_at: row.updated_at,
         }
@@ -165,6 +191,81 @@ impl WalletResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EcashAcceptedMintDto {
+    pub federation_id: String,
+    pub name: String,
+    pub urls: Vec<String>,
+    pub swap_fee_grains: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckoutEcashInfo {
+    pub enabled: bool,
+    pub accepted_mints: Vec<EcashAcceptedMintDto>,
+    pub amount_grains: u64,
+    pub amount_xsl: String,
+    pub memo: String,
+    pub cli_command: String,
+    pub payment_request_uri: String,
+}
+
+pub fn build_checkout_ecash_info(
+    invoice: &InvoiceRow,
+    enabled_mints: &[StoreEcashMintRow],
+) -> Option<CheckoutEcashInfo> {
+    if invoice.ecash_enabled == 0 {
+        return None;
+    }
+    let accepted_mints: Vec<EcashAcceptedMintDto> = enabled_mints
+        .iter()
+        .filter(|m| m.enabled != 0)
+        .map(|m| EcashAcceptedMintDto {
+            federation_id: m.federation_id.clone(),
+            name: m.name.clone(),
+            urls: m.urls(),
+            swap_fee_grains: m.swap_fee_grains.max(0) as u64,
+        })
+        .collect();
+
+    let amount = invoice.amount_grains.max(0) as u64;
+    if accepted_mints.is_empty() {
+        return Some(CheckoutEcashInfo {
+            enabled: false,
+            amount_grains: amount,
+            amount_xsl: format_grains_as_xsl(amount),
+            memo: invoice.id.clone(),
+            cli_command: String::new(),
+            payment_request_uri: String::new(),
+            accepted_mints,
+        });
+    }
+
+    // Prefer the first enabled mint (primary-first order) whose swap_fee_grains < amount so
+    // micro-invoices never generate a CLI command targeting a mint whose fee >= amount.
+    let chosen = accepted_mints
+        .iter()
+        .find(|m| m.swap_fee_grains < amount)
+        .unwrap_or(&accepted_mints[0]);
+    let primary_fed = chosen.federation_id.as_str();
+    let primary_url = chosen.urls.first().map(String::as_str);
+
+    Some(CheckoutEcashInfo {
+        enabled: true,
+        amount_grains: amount,
+        amount_xsl: format_grains_as_xsl(amount),
+        memo: invoice.id.clone(),
+        cli_command: format_ecash_cli_command(primary_fed, amount, &invoice.id),
+        payment_request_uri: format_ecash_payment_uri(
+            primary_fed,
+            amount,
+            primary_url,
+            &invoice.id,
+        ),
+        accepted_mints,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckoutPaymentDto {
     pub txid: String,
     pub out_index: u32,
@@ -172,6 +273,11 @@ pub struct CheckoutPaymentDto {
     pub amount_xsl: String,
     pub confirmations: u64,
     pub double_spend_detected: bool,
+    pub payment_method: String,
+    pub federation_id: Option<String>,
+    pub fee_grains: Option<u64>,
+    pub first_seen_at: Option<String>,
+    pub confirmed_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -185,6 +291,9 @@ pub struct InvoicePaymentDto {
     pub double_spend_detected: bool,
     pub first_seen_at: String,
     pub confirmed_at: Option<String>,
+    pub payment_method: String,
+    pub federation_id: Option<String>,
+    pub fee_grains: Option<u64>,
 }
 
 impl From<InvoicePaymentRow> for InvoicePaymentDto {
@@ -200,6 +309,29 @@ impl From<InvoicePaymentRow> for InvoicePaymentDto {
             double_spend_detected: r.double_spend_detected != 0,
             first_seen_at: r.first_seen_at,
             confirmed_at: r.confirmed_at,
+            payment_method: "onchain".to_string(),
+            federation_id: None,
+            fee_grains: None,
+        }
+    }
+}
+
+impl From<InvoiceEcashPaymentRow> for InvoicePaymentDto {
+    fn from(r: InvoiceEcashPaymentRow) -> Self {
+        let amt = r.gross_grains.max(0) as u64;
+        Self {
+            txid: r.request_id,
+            out_index: r.leaf_index.max(0) as u32,
+            amount_grains: amt,
+            amount_xsl: format_grains_as_xsl(amt),
+            confirmations: 0,
+            block_height: None,
+            double_spend_detected: false,
+            first_seen_at: r.settled_at.clone(),
+            confirmed_at: Some(r.settled_at),
+            payment_method: "ecash".to_string(),
+            federation_id: Some(r.federation_id),
+            fee_grains: Some(r.fee_grains.max(0) as u64),
         }
     }
 }
@@ -220,8 +352,8 @@ pub struct CheckoutResponse {
     pub confirmed_xsl: String,
     pub remaining_grains: u64,
     pub remaining_xsl: String,
-    pub payment_address: String,
-    pub payment_uri: String,
+    pub payment_address: Option<String>,
+    pub payment_uri: Option<String>,
     pub network: String,
     pub status: String,
     pub status_reason: Option<String>,
@@ -234,6 +366,11 @@ pub struct CheckoutResponse {
     pub server_time: String,
     pub paid_at: Option<String>,
     pub settled_at: Option<String>,
+    pub default_payment_method: String,
+    pub ecash_enabled: bool,
+    pub onchain_enabled: bool,
+    pub paid_method: Option<String>,
+    pub ecash: Option<CheckoutEcashInfo>,
     pub payments: Vec<CheckoutPaymentDto>,
 }
 
@@ -252,6 +389,8 @@ pub fn build_checkout_response(
     invoice: &InvoiceRow,
     store: &StoreRow,
     payments: &[InvoicePaymentRow],
+    ecash_payments: &[InvoiceEcashPaymentRow],
+    enabled_mints: &[StoreEcashMintRow],
     network: ScrupleNetwork,
 ) -> CheckoutResponse {
     let amount = invoice.amount_grains.max(0) as u64;
@@ -259,6 +398,43 @@ pub fn build_checkout_response(
     let confirmed = invoice.confirmed_grains.max(0) as u64;
     let remaining = amount.saturating_sub(received);
     let confirmations = compute_effective_confirmations(payments);
+
+    let mut combined_payments: Vec<CheckoutPaymentDto> = payments
+        .iter()
+        .map(|p| {
+            let amt = p.amount_grains.max(0) as u64;
+            CheckoutPaymentDto {
+                txid: p.txid.clone(),
+                out_index: p.out_index.max(0) as u32,
+                amount_grains: amt,
+                amount_xsl: format_grains_as_xsl(amt),
+                confirmations: p.confirmations.max(0) as u64,
+                double_spend_detected: p.double_spend_detected != 0,
+                payment_method: "onchain".to_string(),
+                federation_id: None,
+                fee_grains: None,
+                first_seen_at: Some(p.first_seen_at.clone()),
+                confirmed_at: p.confirmed_at.clone(),
+            }
+        })
+        .collect();
+
+    for ep in ecash_payments {
+        let amt = ep.gross_grains.max(0) as u64;
+        combined_payments.push(CheckoutPaymentDto {
+            txid: ep.request_id.clone(),
+            out_index: ep.leaf_index.max(0) as u32,
+            amount_grains: amt,
+            amount_xsl: format_grains_as_xsl(amt),
+            confirmations: 0,
+            double_spend_detected: false,
+            payment_method: "ecash".to_string(),
+            federation_id: Some(ep.federation_id.clone()),
+            fee_grains: Some(ep.fee_grains.max(0) as u64),
+            first_seen_at: Some(ep.settled_at.clone()),
+            confirmed_at: Some(ep.settled_at.clone()),
+        });
+    }
 
     CheckoutResponse {
         id: invoice.id.clone(),
@@ -289,21 +465,31 @@ pub fn build_checkout_response(
         server_time: now_rfc3339(),
         paid_at: invoice.paid_at.clone(),
         settled_at: invoice.settled_at.clone(),
-        payments: payments
-            .iter()
-            .map(|p| {
-                let amt = p.amount_grains.max(0) as u64;
-                CheckoutPaymentDto {
-                    txid: p.txid.clone(),
-                    out_index: p.out_index.max(0) as u32,
-                    amount_grains: amt,
-                    amount_xsl: format_grains_as_xsl(amt),
-                    confirmations: p.confirmations.max(0) as u64,
-                    double_spend_detected: p.double_spend_detected != 0,
-                }
-            })
-            .collect(),
+        default_payment_method: invoice.default_payment_method.clone(),
+        ecash_enabled: invoice.ecash_enabled != 0,
+        onchain_enabled: invoice.onchain_enabled != 0,
+        paid_method: invoice.paid_method.clone(),
+        ecash: build_checkout_ecash_info(invoice, enabled_mints),
+        payments: combined_payments,
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EcashCheckoutReceipt {
+    pub federation_id: String,
+    pub request_id: String,
+    pub gross_grains: u64,
+    pub gross_xsl: String,
+    pub fee_grains: u64,
+    pub net_grains: u64,
+    pub net_xsl: String,
+    pub settled_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PayInvoiceWithEcashResponse {
+    pub invoice: CheckoutResponse,
+    pub receipt: EcashCheckoutReceipt,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -320,10 +506,10 @@ pub struct InvoiceResponse {
     pub confirmed_xsl: String,
     pub remaining_grains: u64,
     pub remaining_xsl: String,
-    pub payment_address: String,
-    pub payment_addr_hash: String,
-    pub payment_addr_version: u8,
-    pub payment_uri: String,
+    pub payment_address: Option<String>,
+    pub payment_addr_hash: Option<String>,
+    pub payment_addr_version: Option<u8>,
+    pub payment_uri: Option<String>,
     pub checkout_url: String,
     pub confirmations: u64,
     pub required_confirmations: u64,
@@ -331,6 +517,11 @@ pub struct InvoiceResponse {
     pub status_reason: Option<String>,
     pub double_spend_detected: bool,
     pub overpaid: bool,
+    pub default_payment_method: String,
+    pub ecash_enabled: bool,
+    pub onchain_enabled: bool,
+    pub paid_method: Option<String>,
+    pub ecash: Option<CheckoutEcashInfo>,
     pub metadata: Value,
     pub redirect_url: Option<String>,
     pub expires_at: String,
@@ -344,6 +535,8 @@ pub struct InvoiceResponse {
 pub fn build_invoice_response(
     invoice: &InvoiceRow,
     payments: Vec<InvoicePaymentRow>,
+    ecash_payments: Vec<InvoiceEcashPaymentRow>,
+    enabled_mints: &[StoreEcashMintRow],
     public_url: &str,
 ) -> InvoiceResponse {
     let amount = invoice.amount_grains.max(0) as u64;
@@ -353,6 +546,10 @@ pub fn build_invoice_response(
     let confirmations = compute_effective_confirmations(&payments);
     let metadata: Value = serde_json::from_str(&invoice.metadata_json)
         .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
+
+    let mut combined_payments: Vec<InvoicePaymentDto> =
+        payments.into_iter().map(InvoicePaymentDto::from).collect();
+    combined_payments.extend(ecash_payments.into_iter().map(InvoicePaymentDto::from));
 
     InvoiceResponse {
         id: invoice.id.clone(),
@@ -369,7 +566,7 @@ pub fn build_invoice_response(
         remaining_xsl: format_grains_as_xsl(remaining),
         payment_address: invoice.payment_address.clone(),
         payment_addr_hash: invoice.payment_addr_hash.clone(),
-        payment_addr_version: invoice.payment_addr_version as u8,
+        payment_addr_version: invoice.payment_addr_version.map(|v| v as u8),
         payment_uri: invoice.payment_uri.clone(),
         checkout_url: format!("{}/i/{}", public_url.trim_end_matches('/'), invoice.id),
         confirmations,
@@ -378,6 +575,11 @@ pub fn build_invoice_response(
         status_reason: invoice.status_reason.clone(),
         double_spend_detected: invoice.double_spend_detected != 0,
         overpaid: received > amount,
+        default_payment_method: invoice.default_payment_method.clone(),
+        ecash_enabled: invoice.ecash_enabled != 0,
+        onchain_enabled: invoice.onchain_enabled != 0,
+        paid_method: invoice.paid_method.clone(),
+        ecash: build_checkout_ecash_info(invoice, enabled_mints),
         metadata,
         redirect_url: invoice.redirect_url.clone(),
         expires_at: invoice.expires_at.clone(),
@@ -385,7 +587,7 @@ pub fn build_invoice_response(
         settled_at: invoice.settled_at.clone(),
         created_at: invoice.created_at.clone(),
         updated_at: invoice.updated_at.clone(),
-        payments: payments.into_iter().map(InvoicePaymentDto::from).collect(),
+        payments: combined_payments,
     }
 }
 
@@ -563,6 +765,16 @@ pub struct StoreStatsResponse {
     pub store_id: String,
     pub total_settled_grains: u64,
     pub total_settled_xsl: String,
+    pub ecash_balance_grains: u64,
+    pub ecash_balance_xsl: String,
+    pub ecash_mint_count: i64,
+    pub ecash_ready: bool,
+    pub settled_ecash_grains: u64,
+    pub settled_ecash_xsl: String,
+    pub settled_onchain_grains: u64,
+    pub settled_onchain_xsl: String,
+    pub settled_ecash_count: i64,
+    pub settled_onchain_count: i64,
     pub counts: InvoiceCountsDto,
     pub pool: PoolHealthDto,
     pub webhooks: WebhookHealthDto,
@@ -761,4 +973,232 @@ pub struct WalletSendResponse {
     pub change_xsl: String,
     pub tx_bytes: usize,
     pub fast_fluff: bool,
+}
+
+// ============================================================================
+// Admin Ecash Wallet DTOs
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EcashMintSummary {
+    pub federation_id: String,
+    pub name: String,
+    pub urls: Vec<String>,
+    pub enabled: bool,
+    pub is_primary: bool,
+    pub network: String,
+    pub status: String,
+    pub balance_grains: u64,
+    pub balance_xsl: String,
+    pub unspent_note_count: usize,
+    pub max_single_send_grains: u64,
+    pub max_single_send_xsl: String,
+    pub swap_fee_grains: u64,
+    pub min_melt_fee_reserve_grains: u64,
+    pub soft_balance_cap_grains: u64,
+    pub retired_tree_grains: u64,
+    pub reserves_healthy: Option<bool>,
+    pub last_synced_at: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EcashWalletOverview {
+    pub initialized: bool,
+    pub ecash_enabled: bool,
+    pub default_payment_method: String,
+    pub default_mint_url: Option<String>,
+    pub default_mint_urls: Vec<String>,
+    pub total_balance_grains: u64,
+    pub total_balance_xsl: String,
+    pub total_unspent_notes: usize,
+    pub mints: Vec<EcashMintSummary>,
+    pub notes_needing_consolidation: usize,
+    pub retired_tree_warning: bool,
+    pub can_spend: bool,
+    pub totp_enabled: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct EcashInitResponse {
+    pub initialized: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mnemonic: Option<String>,
+}
+
+impl fmt::Debug for EcashInitResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EcashInitResponse")
+            .field("initialized", &self.initialized)
+            .field("mnemonic", &self.mnemonic.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct EcashAddMintResponse {
+    pub mint: EcashMintSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mnemonic: Option<String>,
+}
+
+impl fmt::Debug for EcashAddMintResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EcashAddMintResponse")
+            .field("mint", &self.mint)
+            .field("mnemonic", &self.mnemonic.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EcashMintResponse {
+    pub mint: EcashMintSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EcashDeleteMintResponse {
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EcashReceiveResponse {
+    pub federation_id: String,
+    pub gross_grains: u64,
+    pub gross_xsl: String,
+    pub fee_grains: u64,
+    pub net_grains: u64,
+    pub net_xsl: String,
+    pub transaction_id: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct EcashSendResponse {
+    pub token: String,
+    pub federation_id: String,
+    pub amount_grains: u64,
+    pub amount_xsl: String,
+    pub fee_grains: u64,
+    pub change_grains: u64,
+    pub transaction_id: String,
+}
+
+impl fmt::Debug for EcashSendResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EcashSendResponse")
+            .field("token", &"[REDACTED]")
+            .field("federation_id", &self.federation_id)
+            .field("amount_grains", &self.amount_grains)
+            .field("fee_grains", &self.fee_grains)
+            .field("change_grains", &self.change_grains)
+            .field("transaction_id", &self.transaction_id)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EcashMeltResponse {
+    pub quote_id: String,
+    pub status: String,
+    pub federation_id: String,
+    pub amount_grains: u64,
+    pub amount_xsl: String,
+    pub fee_reserve_grains: u64,
+    pub l1_txid: Option<String>,
+    pub transaction_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EcashMintQuoteResponse {
+    pub quote_id: String,
+    pub address: String,
+    pub amount_grains: u64,
+    pub amount_xsl: String,
+    pub state: String,
+    pub required_confirmations: u64,
+    pub expiry_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EcashMintClaimResponse {
+    pub federation_id: String,
+    pub quote_id: String,
+    pub state: String,
+    pub minted_grains: u64,
+    pub minted_xsl: String,
+    pub transaction_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EcashConsolidateResponse {
+    pub federation_id: String,
+    pub inputs_merged: usize,
+    pub fee_grains: u64,
+    pub output_grains: u64,
+    pub output_xsl: String,
+    pub transaction_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EcashMigrateResponse {
+    pub federation_id: String,
+    pub migrated_notes: usize,
+    pub migrated_grains: u64,
+    pub migrated_xsl: String,
+    pub transaction_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EcashTransactionResponse {
+    pub id: String,
+    pub store_id: String,
+    pub invoice_id: Option<String>,
+    pub federation_id: String,
+    pub kind: String,
+    pub gross_grains: u64,
+    pub gross_xsl: String,
+    pub fee_grains: u64,
+    pub net_grains: u64,
+    pub net_xsl: String,
+    pub status: String,
+    pub request_id: Option<String>,
+    pub quote_id: Option<String>,
+    pub l1_txid: Option<String>,
+    pub memo: Option<String>,
+    pub destination: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl From<EcashTransactionRow> for EcashTransactionResponse {
+    fn from(r: EcashTransactionRow) -> Self {
+        let gross = r.gross_grains.max(0) as u64;
+        let fee = r.fee_grains.max(0) as u64;
+        let net = r.net_grains.max(0) as u64;
+        Self {
+            id: r.id,
+            store_id: r.store_id,
+            invoice_id: r.invoice_id,
+            federation_id: r.federation_id,
+            kind: r.kind,
+            gross_grains: gross,
+            gross_xsl: format_grains_as_xsl(gross),
+            fee_grains: fee,
+            net_grains: net,
+            net_xsl: format_grains_as_xsl(net),
+            status: r.status,
+            request_id: r.request_id,
+            quote_id: r.quote_id,
+            l1_txid: r.l1_txid,
+            memo: r.memo,
+            destination: r.destination,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EcashTransactionsListResponse {
+    pub transactions: Vec<EcashTransactionResponse>,
 }

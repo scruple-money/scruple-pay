@@ -10,6 +10,12 @@ pub const GRAINS_PER_XSL: u64 = 100_000_000;
 /// Scruple mempool/wallet dust floor: 5,000 grains (0.00005 XSL).
 pub const DUST_FLOOR_GRAINS: u64 = 5_000;
 
+/// Minimum ecash invoice amount in grains (`> swap_fee_grains` default of 1 grain).
+pub const MIN_ECASH_AMOUNT_GRAINS: u64 = 2;
+
+/// Default merchant per-mint soft balance cap: 10,000 XSL (`1_000_000_000_000` grains).
+pub const DEFAULT_MERCHANT_SOFT_CAP_GRAINS: u64 = 1_000_000_000_000;
+
 /// Minimum transaction relay fee rate in grains per serialized byte.
 pub const MIN_RELAY_FEE_PER_BYTE: u64 = 1;
 
@@ -170,6 +176,42 @@ impl FromStr for WalletMode {
             "static_address" => Ok(Self::StaticAddress),
             "hot_wallet" => Ok(Self::HotWallet),
             other => Err(format!("invalid wallet mode {other:?}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PaymentMethod {
+    Ecash,
+    Onchain,
+}
+
+impl PaymentMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ecash => "ecash",
+            Self::Onchain => "onchain",
+        }
+    }
+}
+
+impl fmt::Display for PaymentMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for PaymentMethod {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ecash" => Ok(Self::Ecash),
+            "onchain" => Ok(Self::Onchain),
+            other => Err(format!(
+                "invalid payment method {other:?} (expected 'ecash' or 'onchain')"
+            )),
         }
     }
 }
@@ -423,6 +465,32 @@ pub fn format_payment_uri(bech32m_address: &str, amount_grains: u64) -> String {
         bech32m_address,
         format_grains_as_xsl(amount_grains)
     )
+}
+
+/// Format copyable `scruple-cash` CLI helper command for paying an invoice with ecash.
+pub fn format_ecash_cli_command(federation_id: &str, amount_grains: u64, memo: &str) -> String {
+    format!("scruple-cash send --fed-id {federation_id} --amount {amount_grains} --memo {memo}")
+}
+
+/// Format ScruplePay ecash checkout payment request URI for QR codes.
+pub fn format_ecash_payment_uri(
+    federation_id: &str,
+    amount_grains: u64,
+    mint_url: Option<&str>,
+    memo: &str,
+) -> String {
+    let mut uri = format!("scruple-ecash:{federation_id}?amount={amount_grains}");
+    if let Some(url) = mint_url {
+        let encoded_mint: String = url::form_urlencoded::byte_serialize(url.as_bytes()).collect();
+        uri.push_str("&mint=");
+        uri.push_str(&encoded_mint);
+    }
+    if !memo.is_empty() {
+        let encoded_memo: String = url::form_urlencoded::byte_serialize(memo.as_bytes()).collect();
+        uri.push_str("&memo=");
+        uri.push_str(&encoded_memo);
+    }
+    uri
 }
 
 #[cfg(test)]

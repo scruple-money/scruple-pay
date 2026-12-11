@@ -1,10 +1,10 @@
 <script lang="ts">
   import { api, ApiError } from '../lib/api';
   import { auth } from '../lib/auth.svelte';
-  import { formatDateTime, safeHttpUrl, SCRUPLE_SYMBOL } from '../lib/format';
+  import { formatDateTime, safeHttpUrl, SCRUPLE_SYMBOL, truncateMiddle } from '../lib/format';
   import { router } from '../lib/router.svelte';
   import { toast } from '../lib/toast.svelte';
-  import type { Invoice } from '../lib/types';
+  import type { Invoice, PaymentMethod } from '../lib/types';
   import CopyButton from '../components/CopyButton.svelte';
   import Modal from '../components/Modal.svelte';
   import QrCode from '../components/QrCode.svelte';
@@ -19,6 +19,8 @@
   let invoice = $state<Invoice | null>(null);
   let loading = $state(true);
   let error = $state<string | null>(null);
+  let qrMode = $state<PaymentMethod>('ecash');
+  let qrInitialized = $state(false);
 
   let invalidateOpen = $state(false);
   let invalidateReason = $state('');
@@ -37,23 +39,67 @@
     invoice ? Math.max(invoice.required_confirmations, invoice.double_spend_detected ? 1 : 0) : 0
   );
 
+  const hasEcashQr = $derived(Boolean(invoice?.ecash?.enabled && invoice?.ecash?.payment_request_uri));
+  const hasOnchainQr = $derived(Boolean(invoice?.payment_uri));
+  const activeQrValue = $derived.by(() => {
+    if (!invoice) return null;
+    if (qrMode === 'ecash' && hasEcashQr && invoice.ecash) {
+      return invoice.ecash.payment_request_uri;
+    }
+    if (hasOnchainQr && invoice.payment_uri) {
+      return invoice.payment_uri;
+    }
+    if (hasEcashQr && invoice.ecash) {
+      return invoice.ecash.payment_request_uri;
+    }
+    return null;
+  });
+
+  let loadSeq = 0;
+
   async function loadInvoice(sid: string, id: string) {
+    const seq = ++loadSeq;
     loading = true;
     error = null;
     try {
-      invoice = await api.getInvoice(sid, id);
+      const data = await api.getInvoice(sid, id);
+      if (seq !== loadSeq) return;
+      invoice = data;
+      if (!qrInitialized) {
+        const ecashOk = Boolean(data.ecash?.enabled && data.ecash?.payment_request_uri);
+        const onchainOk = Boolean(data.payment_uri);
+        if (ecashOk && onchainOk) {
+          qrMode = data.default_payment_method === 'onchain' ? 'onchain' : 'ecash';
+        } else if (ecashOk) {
+          qrMode = 'ecash';
+        } else {
+          qrMode = 'onchain';
+        }
+        qrInitialized = true;
+      }
     } catch (err) {
+      if (seq !== loadSeq) return;
       error = err instanceof ApiError ? err.message : 'Failed to load invoice.';
     } finally {
-      loading = false;
+      if (seq === loadSeq) {
+        loading = false;
+      }
     }
   }
 
   $effect(() => {
     const sid = storeId;
     const id = invoiceId;
+    ++loadSeq;
+    invoice = null;
+    error = null;
+    qrInitialized = false;
+    invalidateOpen = false;
+    invalidateReason = '';
     if (sid && id) {
       void loadInvoice(sid, id);
+    } else {
+      loading = false;
     }
   });
 
@@ -89,6 +135,18 @@
         <h1 class="page-title mono" style="font-size: 18px;">{invoiceId}</h1>
         {#if invoice}
           <StatusBadge status={invoice.status} />
+          {#if invoice.paid_method === 'ecash'}
+            <span class="badge badge-accent">Paid via Ecash (Instant)</span>
+          {:else if invoice.paid_method === 'onchain'}
+            <span class="badge badge-info">Paid On-Chain</span>
+          {:else}
+            {#if invoice.ecash_enabled}
+              <span class="badge badge-accent">Ecash</span>
+            {/if}
+            {#if invoice.onchain_enabled}
+              <span class="badge badge-info">On-Chain</span>
+            {/if}
+          {/if}
           {#if invoice.double_spend_detected}
             <span class="badge badge-danger">Double-Spend Detected</span>
           {/if}
@@ -144,7 +202,13 @@
           <div>
             <div class="text-xs muted" style="text-transform: uppercase; letter-spacing: 0.05em;">Received</div>
             <div class="big-num tabular">{invoice.received_xsl} <span class="text-sm muted">XSL</span></div>
-            <div class="text-xs muted mono tabular">Confirmed: {invoice.confirmed_xsl} XSL</div>
+            <div class="text-xs muted mono tabular">
+              {#if invoice.paid_method === 'ecash'}
+                Settled via Ecash (Instant)
+              {:else}
+                Confirmed: {invoice.confirmed_xsl} XSL
+              {/if}
+            </div>
           </div>
         </div>
 
@@ -158,9 +222,28 @@
             <dd>{invoice.description || '—'}</dd>
           </div>
           <div class="kv-row">
-            <dt>Confirmations</dt>
+            <dt>Payment Rails</dt>
+            <dd class="row-wrap" style="gap: 6px;">
+              {#if invoice.ecash_enabled}
+                <span class="badge badge-accent">
+                  Ecash{invoice.default_payment_method === 'ecash' ? ' (Default)' : ''}
+                </span>
+              {/if}
+              {#if invoice.onchain_enabled}
+                <span class="badge badge-info">
+                  On-Chain{invoice.default_payment_method === 'onchain' ? ' (Default)' : ''}
+                </span>
+              {/if}
+            </dd>
+          </div>
+          <div class="kv-row">
+            <dt>Settlement</dt>
             <dd class="mono tabular">
-              {#if effectiveRequiredConfs === 0}
+              {#if invoice.paid_method === 'ecash'}
+                Instant (Ecash STARK swap)
+              {:else if !invoice.onchain_enabled}
+                Ecash Instant (no on-chain confirmations)
+              {:else if effectiveRequiredConfs === 0}
                 {invoice.confirmations ?? 0} <span class="muted">(0-conf instant)</span>
               {:else}
                 {invoice.confirmations ?? 0} / {effectiveRequiredConfs}
@@ -176,20 +259,59 @@
               <dd class="mono">{invoice.status_reason}</dd>
             </div>
           {/if}
+
+          {#if invoice.ecash && invoice.ecash.enabled}
+            <div class="kv-row">
+              <dt>Ecash Mints</dt>
+              <dd class="stack" style="gap: 4px;">
+                {#each invoice.ecash.accepted_mints as m (m.federation_id)}
+                  <div class="text-xs">
+                    <strong>{m.name}</strong>
+                    <span class="mono muted" style="margin-left: 6px;" title={m.federation_id}>
+                      ({truncateMiddle(m.federation_id, 10, 8)})
+                    </span>
+                  </div>
+                {/each}
+              </dd>
+            </div>
+            <div class="kv-row">
+              <dt>Ecash Request URI</dt>
+              <dd class="row-wrap" style="gap: 8px;">
+                <span class="mono text-xs" style="word-break: break-all;">{invoice.ecash.payment_request_uri}</span>
+                <CopyButton text={invoice.ecash.payment_request_uri} label="Copy" size="xs" />
+              </dd>
+            </div>
+            {#if invoice.ecash.cli_command}
+              <div class="kv-row">
+                <dt>Ecash CLI Helper</dt>
+                <dd class="row-wrap" style="gap: 8px;">
+                  <span class="mono text-xs" style="word-break: break-all;">{invoice.ecash.cli_command}</span>
+                  <CopyButton text={invoice.ecash.cli_command} label="Copy" size="xs" />
+                </dd>
+              </div>
+            {/if}
+          {/if}
+
           <div class="kv-row">
-            <dt>Payment Address</dt>
+            <dt>On-Chain Address</dt>
             <dd class="row-wrap" style="gap: 8px;">
-              <span class="mono text-xs" style="word-break: break-all;">{invoice.payment_address}</span>
-              <CopyButton text={invoice.payment_address} label="Copy" size="xs" />
+              {#if invoice.payment_address}
+                <span class="mono text-xs" style="word-break: break-all;">{invoice.payment_address}</span>
+                <CopyButton text={invoice.payment_address} label="Copy" size="xs" />
+              {:else}
+                <span class="muted text-xs">— (Ecash only)</span>
+              {/if}
             </dd>
           </div>
-          <div class="kv-row">
-            <dt>Payment URI</dt>
-            <dd class="row-wrap" style="gap: 8px;">
-              <span class="mono text-xs" style="word-break: break-all;">{invoice.payment_uri}</span>
-              <CopyButton text={invoice.payment_uri} label="Copy" size="xs" />
-            </dd>
-          </div>
+          {#if invoice.payment_uri}
+            <div class="kv-row">
+              <dt>On-Chain URI</dt>
+              <dd class="row-wrap" style="gap: 8px;">
+                <span class="mono text-xs" style="word-break: break-all;">{invoice.payment_uri}</span>
+                <CopyButton text={invoice.payment_uri} label="Copy" size="xs" />
+              </dd>
+            </div>
+          {/if}
           <div class="kv-row">
             <dt>Redirect URL</dt>
             <dd>
@@ -228,10 +350,51 @@
       <!-- QR Card -->
       <div class="card card-body qr-panel">
         <h2 style="font-size: 14px;">Payment QR</h2>
-        <QrCode value={invoice.payment_uri} size={184} />
-        <p class="text-xs muted" style="text-align: center;">
-          Scan with any Scruple wallet or open the hosted checkout page.
-        </p>
+
+        {#if hasEcashQr && hasOnchainQr}
+          <div class="qr-toggle" role="tablist" aria-label="QR rail">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={qrMode === 'ecash'}
+              class="qr-toggle-btn"
+              class:qr-toggle-active={qrMode === 'ecash'}
+              onclick={() => { qrMode = 'ecash'; }}
+            >
+              Ecash
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={qrMode === 'onchain'}
+              class="qr-toggle-btn"
+              class:qr-toggle-active={qrMode === 'onchain'}
+              onclick={() => { qrMode = 'onchain'; }}
+            >
+              On-Chain
+            </button>
+          </div>
+        {/if}
+
+        {#if activeQrValue}
+          <QrCode
+            value={activeQrValue}
+            size={184}
+            label={qrMode === 'ecash' && hasEcashQr ? 'Ecash payment request QR' : 'On-chain Scruple payment QR'}
+          />
+          <p class="text-xs muted" style="text-align: center;">
+            {#if qrMode === 'ecash' && hasEcashQr}
+              Ecash payment request URI for instant settlement.
+            {:else}
+              Scan with any Scruple wallet or open the hosted checkout page.
+            {/if}
+          </p>
+        {:else}
+          <p class="text-xs muted" style="text-align: center; padding: 24px 0;">
+            No payment QR available.
+          </p>
+        {/if}
+
         <button
           type="button"
           class="btn btn-sm"
@@ -243,38 +406,57 @@
       </div>
     </div>
 
-    <!-- On-chain / Mempool Payments -->
+    <!-- Payments / Receipts -->
     <div class="card">
       <div class="card-header">
-        <h2 style="font-size: 15px;">Detected Transactions</h2>
+        <h2 style="font-size: 15px;">Detected Payments &amp; Receipts</h2>
         <span class="text-xs muted">{invoice.payments?.length ?? 0} total</span>
       </div>
       {#if !invoice.payments || invoice.payments.length === 0}
         <div class="empty-state">
-          <p class="text-sm">No transactions detected for this invoice yet.</p>
+          <p class="text-sm">No ecash or on-chain payments detected for this invoice yet.</p>
         </div>
       {:else}
         <div class="table-wrap">
           <table class="data-table">
             <thead>
               <tr>
-                <th>TXID</th>
+                <th>Method</th>
+                <th>Receipt / TXID</th>
                 <th>Amount</th>
-                <th>Confirmations</th>
-                <th>Block Height</th>
+                <th>Details</th>
                 <th>Flags</th>
                 <th></th>
               </tr>
             </thead>
             <tbody>
               {#each invoice.payments as p, i (p.txid + ':' + (p.out_index ?? i))}
+                {@const isEcash = p.payment_method === 'ecash'}
                 <tr>
+                  <td>
+                    <span class={`badge ${isEcash ? 'badge-accent' : 'badge-info'}`}>
+                      {isEcash ? 'Ecash' : 'On-Chain'}
+                    </span>
+                  </td>
                   <td class="mono text-xs" style="word-break: break-all;">{p.txid}</td>
                   <td class="mono tabular" style="font-weight: 600;">{p.amount_xsl} XSL</td>
-                  <td class="mono tabular">{p.confirmations}</td>
-                  <td class="mono tabular text-xs muted">{p.block_height ?? 'Mempool'}</td>
+                  <td class="mono tabular text-xs muted">
+                    {#if isEcash}
+                      Instant
+                      {#if p.fee_grains != null && p.fee_grains > 0}
+                        · fee {p.fee_grains} gr
+                      {/if}
+                      {#if p.federation_id}
+                        · fed {truncateMiddle(p.federation_id, 8, 6)}
+                      {/if}
+                    {:else}
+                      {p.confirmations} {p.confirmations === 1 ? 'conf' : 'confs'} · {p.block_height !== null && p.block_height !== undefined ? `block #${p.block_height}` : 'Mempool'}
+                    {/if}
+                  </td>
                   <td>
-                    {#if p.double_spend_detected}
+                    {#if isEcash}
+                      <span class="badge badge-success">Attested</span>
+                    {:else if p.double_spend_detected}
                       <span class="badge badge-danger">Double-Spend</span>
                     {:else}
                       <span class="badge badge-success">Clean</span>
@@ -387,5 +569,35 @@
     flex-direction: column;
     align-items: center;
     gap: 12px;
+  }
+
+  .qr-toggle {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    width: 100%;
+    padding: 3px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+  }
+
+  .qr-toggle-btn {
+    height: 26px;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .qr-toggle-active {
+    background: var(--surface);
+    color: var(--text);
+    border-color: var(--border);
+    box-shadow: var(--shadow-xs);
   }
 </style>

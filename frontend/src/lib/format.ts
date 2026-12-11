@@ -1,3 +1,5 @@
+import type { Invoice } from './types';
+
 /**
  * Exact integer/BigInt Scruple (XSL / ℈) currency formatting and parsing.
  * 1 XSL = 100,000,000 grains (8 decimal places).
@@ -6,12 +8,21 @@
 
 export const GRAINS_PER_XSL = 100_000_000n;
 export const DUST_FLOOR_GRAINS = 5_000;
+export const ECASH_MIN_AMOUNT_GRAINS = 2;
 export const SCRUPLE_SYMBOL = '℈';
 
 export function formatGrainsAsXsl(grains: number | bigint | string): string {
   let g: bigint;
   try {
-    g = typeof grains === 'bigint' ? grains : BigInt(Math.trunc(Number(grains)));
+    if (typeof grains === 'bigint') {
+      g = grains;
+    } else if (typeof grains === 'string') {
+      const trimmed = grains.trim();
+      if (!trimmed) return '0';
+      g = BigInt(trimmed);
+    } else {
+      g = BigInt(Math.trunc(grains));
+    }
   } catch {
     return '0';
   }
@@ -75,9 +86,16 @@ export function parseXslToGrains(
   }
 }
 
-export function formatXslWithUnit(xsl: string | undefined, grains?: number): string {
-  const val = xsl && xsl.length > 0 ? xsl : formatGrainsAsXsl(grains ?? 0);
-  return `${val} XSL`;
+export function invoiceMethodBadge(
+  inv: Pick<Invoice, 'paid_method' | 'ecash_enabled' | 'onchain_enabled'>
+): { label: string; cls: string } {
+  if (inv.paid_method === 'ecash') return { label: 'Paid · Ecash', cls: 'badge-accent' };
+  if (inv.paid_method === 'onchain') return { label: 'Paid · On-Chain', cls: 'badge-info' };
+  if (inv.ecash_enabled && inv.onchain_enabled) {
+    return { label: 'Ecash + On-Chain', cls: 'badge-accent' };
+  }
+  if (inv.ecash_enabled) return { label: 'Ecash', cls: 'badge-accent' };
+  return { label: 'On-Chain', cls: 'badge-info' };
 }
 
 export function truncateMiddle(value: string, head = 12, tail = 8): string {
@@ -170,6 +188,15 @@ export function safeHttpUrl(url: string | null | undefined): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Defense-in-depth URL sanitizer: only permits scruple: payment URIs.
+ */
+export function safeScrupleUri(uri: string | null | undefined): string | null {
+  if (!uri) return null;
+  const trimmed = uri.trim();
+  return trimmed.startsWith('scruple:') ? trimmed : null;
 }
 
 export function safeBrandColor(color: string | null | undefined): string {

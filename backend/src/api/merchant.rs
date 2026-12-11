@@ -15,7 +15,8 @@ use crate::core::dto::{
     build_invoice_response, InvoiceResponse, StoreResponse, WebhookDeliveryResponse,
     WebhookResponse, WebhookWithSecretResponse,
 };
-use crate::core::invoice::{create_invoice, CreateInvoiceInput};
+use crate::core::ecash::load_store_ecash_summary;
+use crate::core::invoice::{create_invoice, hydrate_invoice_responses, CreateInvoiceInput};
 use crate::db::repo;
 use crate::error::{AppError, AppResult};
 use crate::webhooks::signing::validate_webhook_events;
@@ -36,7 +37,14 @@ pub async fn get_store(
         .await?
         .ok_or_else(|| AppError::not_found("STORE_NOT_FOUND", "Store not found"))?;
     let counts = repo::get_address_pool_counts(&state.db, &store_id).await?;
-    Ok(Json(StoreResponse::from_row(store, &counts)))
+    let network = state.scruple.current_network().await;
+    let ecash_summary =
+        load_store_ecash_summary(&state.db, state.ecash.as_ref(), network, &store_id).await?;
+    Ok(Json(StoreResponse::from_row(
+        store,
+        &counts,
+        &ecash_summary,
+    )))
 }
 
 pub async fn create_store_invoice(
@@ -116,15 +124,8 @@ pub async fn list_store_invoices(
     )
     .await?;
 
-    let mut items = Vec::with_capacity(rows.len());
-    for row in rows {
-        let payments = repo::list_invoice_payments(&state.db, &row.id).await?;
-        items.push(build_invoice_response(
-            &row,
-            payments,
-            &state.config.public_url,
-        ));
-    }
+    let items =
+        hydrate_invoice_responses(&state.db, &store_id, rows, &state.config.public_url).await?;
 
     Ok(Json(json!({
         "items": items,
@@ -149,9 +150,13 @@ pub async fn get_store_invoice(
         .await?
         .ok_or_else(|| AppError::not_found("INVOICE_NOT_FOUND", "Invoice not found"))?;
     let payments = repo::list_invoice_payments(&state.db, &row.id).await?;
+    let ecash_payments = repo::list_invoice_ecash_payments(&state.db, &row.id).await?;
+    let enabled_mints = repo::list_enabled_store_ecash_mints(&state.db, &store_id).await?;
     Ok(Json(build_invoice_response(
         &row,
         payments,
+        ecash_payments,
+        &enabled_mints,
         &state.config.public_url,
     )))
 }

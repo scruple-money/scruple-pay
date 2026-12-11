@@ -117,7 +117,7 @@
         <span class="brand-badge" aria-hidden="true">{SCRUPLE_SYMBOL}</span>
         <div>
           <div class="brand-name">ScruplePay</div>
-          <div class="brand-sub text-xs muted">Non-Custodial</div>
+          <div class="brand-sub text-xs muted">Ecash &amp; On-Chain</div>
         </div>
       </a>
       <span
@@ -170,8 +170,8 @@
           }}
         >
           <span>{item.label}</span>
-          {#if item.match === 'admin-wallet' && auth.activeStore?.low_pool_warning}
-            <span class="nav-alert-dot" title="Low address pool"></span>
+          {#if item.match === 'admin-wallet' && auth.activeStore && (!auth.activeStore.ecash_ready && auth.activeStore.low_pool_warning)}
+            <span class="nav-alert-dot" title="Wallet setup attention needed"></span>
           {/if}
         </a>
       {/each}
@@ -272,7 +272,7 @@
 <Modal
   open={createStoreOpen}
   title="Create Store"
-  subtitle="Each store has its own watch-only wallet, invoices, API keys, and webhooks."
+  subtitle="Each store has its own Ecash wallet, on-chain address pool, invoices, API keys, and webhooks."
   onclose={() => { createStoreOpen = false; }}
 >
   <form class="stack" onsubmit={handleCreateStore}>

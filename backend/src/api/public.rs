@@ -1,4 +1,5 @@
 use std::convert::Infallible;
+use std::fmt;
 use std::time::Duration;
 
 use axum::extract::{Path, State};
@@ -7,12 +8,14 @@ use axum::response::Html;
 use axum::Json;
 use futures_util::stream::{self, Stream};
 use futures_util::StreamExt;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::api::AppState;
 use crate::auth::rate_limit::ClientIp;
-use crate::core::dto::{build_checkout_response, CheckoutResponse};
+use crate::core::dto::{build_checkout_response, CheckoutResponse, PayInvoiceWithEcashResponse};
+use crate::core::ecash::pay_invoice_with_ecash;
 use crate::db::repo;
 use crate::error::{AppError, AppResult};
 
@@ -44,10 +47,52 @@ async fn load_checkout_snapshot(state: &AppState, invoice_id: &str) -> AppResult
         .await?
         .ok_or_else(|| AppError::not_found("STORE_NOT_FOUND", "Store not found"))?;
     let payments = repo::list_invoice_payments(&state.db, &invoice.id).await?;
+    let ecash_payments = repo::list_invoice_ecash_payments(&state.db, &invoice.id).await?;
+    let enabled_mints = repo::list_enabled_store_ecash_mints(&state.db, &store.id).await?;
     let network = state.scruple.current_network().await;
     Ok(build_checkout_response(
-        &invoice, &store, &payments, network,
+        &invoice,
+        &store,
+        &payments,
+        &ecash_payments,
+        &enabled_mints,
+        network,
     ))
+}
+
+#[derive(Deserialize)]
+pub struct PayCheckoutEcashRequest {
+    pub token: String,
+}
+
+impl fmt::Debug for PayCheckoutEcashRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PayCheckoutEcashRequest")
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+pub async fn pay_checkout_ecash(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    Path(invoice_id): Path<String>,
+    Json(req): Json<PayCheckoutEcashRequest>,
+) -> AppResult<Json<PayInvoiceWithEcashResponse>> {
+    state.rate_limiters.checkout_ecash.check(ip)?;
+    let resp = pay_invoice_with_ecash(
+        &state.db,
+        state.scruple.as_ref(),
+        state.ecash.as_ref(),
+        &state.event_bus,
+        &state.webhooks,
+        &state.invoice_locks,
+        &state.config.public_url,
+        &invoice_id,
+        &req.token,
+    )
+    .await?;
+    Ok(Json(resp))
 }
 
 pub async fn get_checkout(
@@ -107,7 +152,7 @@ pub async fn openapi_json(State(state): State<AppState>) -> Json<Value> {
         "info": {
             "title": "ScruplePay API",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "Self-hosted checkout and payment processing API for Scruple (XSL / ℈). Supports watch-only address pools, static/multisig addresses, and optional per-store SQIsign HD hot wallets (fund sending is restricted to Admin sessions with mandatory TOTP 2FA and is never exposed over Merchant API keys or MCP)."
+            "description": "Self-hosted checkout and payment processing API for Scruple (XSL / ℈). Supports SIP-0002 post-quantum eCash as the default instant-settlement payment method alongside on-chain XSL (watch-only address pools, static/multisig addresses, and optional per-store SQIsign HD hot wallets). Fund sending/melting is restricted to Admin Owner sessions with mandatory TOTP 2FA and is never exposed over Merchant API keys or MCP."
         },
         "servers": [
             { "url": state.config.public_url }
@@ -144,11 +189,17 @@ pub async fn openapi_json(State(state): State<AppState>) -> Json<Value> {
                     "type": "object",
                     "properties": {
                         "amount_xsl": { "type": "string", "description": "Decimal XSL amount (up to 8 decimals, e.g. '1.5'). Mutually exclusive with amount_grains." },
-                        "amount_grains": { "type": "integer", "minimum": 5000, "description": "Atomic grains (1 XSL = 100,000,000 grains; min 5,000). Mutually exclusive with amount_xsl." },
+                        "amount_grains": { "type": "integer", "minimum": 2, "description": "Atomic grains (1 XSL = 100,000,000 grains; min 2 for ecash-only, min 5,000 for on-chain). Mutually exclusive with amount_xsl." },
                         "order_id": { "type": "string" },
                         "description": { "type": "string" },
                         "expiry_secs": { "type": "integer", "minimum": 60, "maximum": 86400 },
                         "redirect_url": { "type": "string", "format": "uri" },
+                        "payment_methods": {
+                            "type": "array",
+                            "items": { "type": "string", "enum": ["ecash", "onchain"] },
+                            "description": "Optional payment method override; defaults to the store's enabled rails (ecash default)."
+                        },
+                        "default_payment_method": { "type": "string", "enum": ["ecash", "onchain"] },
                         "metadata": { "type": "object" }
                     }
                 },
@@ -167,8 +218,16 @@ pub async fn openapi_json(State(state): State<AppState>) -> Json<Value> {
                         "confirmed_xsl": { "type": "string" },
                         "remaining_grains": { "type": "integer" },
                         "remaining_xsl": { "type": "string" },
-                        "payment_address": { "type": "string" },
-                        "payment_uri": { "type": "string" },
+                        "payment_address": { "type": ["string", "null"] },
+                        "payment_addr_hash": { "type": ["string", "null"] },
+                        "payment_addr_version": { "type": ["integer", "null"] },
+                        "payment_uri": { "type": ["string", "null"] },
+                        "default_payment_method": { "type": "string", "enum": ["ecash", "onchain"] },
+                        "ecash_enabled": { "type": "boolean" },
+                        "onchain_enabled": { "type": "boolean" },
+                        "paid_method": { "type": ["string", "null"], "enum": ["ecash", "onchain", null] },
+                        "ecash": { "type": ["object", "null"] },
+                        "metadata": { "type": "object" },
                         "checkout_url": { "type": "string" },
                         "confirmations": { "type": "integer" },
                         "required_confirmations": {
@@ -186,7 +245,9 @@ pub async fn openapi_json(State(state): State<AppState>) -> Json<Value> {
                         "expires_at": { "type": "string", "format": "date-time" },
                         "paid_at": { "type": ["string", "null"], "format": "date-time" },
                         "settled_at": { "type": ["string", "null"], "format": "date-time" },
-                        "created_at": { "type": "string", "format": "date-time" }
+                        "created_at": { "type": "string", "format": "date-time" },
+                        "updated_at": { "type": "string", "format": "date-time" },
+                        "payments": { "type": "array", "items": { "type": "object" } }
                     }
                 }
             }
@@ -200,9 +261,32 @@ pub async fn openapi_json(State(state): State<AppState>) -> Json<Value> {
             },
             "/api/v1/checkout/{invoice_id}": {
                 "get": {
-                    "summary": "Public hosted checkout payload",
+                    "summary": "Public hosted checkout payload (ecash + on-chain details)",
                     "parameters": [{ "name": "invoice_id", "in": "path", "required": true, "schema": { "type": "string" } }],
                     "responses": { "200": { "description": "Checkout invoice details" }, "404": { "description": "Not found" } }
+                }
+            },
+            "/api/v1/checkout/{invoice_id}/ecash": {
+                "post": {
+                    "summary": "Submit a SIP-0002 scashA... bearer token to settle an invoice instantly",
+                    "parameters": [{ "name": "invoice_id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["token"],
+                                    "properties": { "token": { "type": "string" } }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": { "description": "Invoice settled instantly via ecash with receipt" },
+                        "400": { "description": "Invalid token, untrusted mint, locked token, or underpayment" },
+                        "409": { "description": "Token already spent/pending, invoice expired/not payable, or ECASH_CONFLICT_AFTER_SWAP" }
+                    }
                 }
             },
             "/api/v1/checkout/{invoice_id}/events": {
@@ -322,10 +406,11 @@ pub async fn api_docs_html() -> Html<&'static str> {
     <h2>Core Endpoints</h2>
     <p><span class="method GET">GET</span><code>/api/v1/health</code> — Server &amp; Scruple node status</p>
     <p><span class="method GET">GET</span><code>/api/v1/stores/{store_id}</code> — Store metadata &amp; pool availability</p>
-    <p><span class="method POST">POST</span><code>/api/v1/stores/{store_id}/invoices</code> — Create invoice (<code>amount_xsl</code> or <code>amount_grains</code> &ge; 5,000)</p>
+    <p><span class="method POST">POST</span><code>/api/v1/stores/{store_id}/invoices</code> — Create invoice (ecash default &ge; 2 grains; on-chain &ge; 5,000 grains)</p>
     <p><span class="method GET">GET</span><code>/api/v1/stores/{store_id}/invoices</code> — List invoices</p>
     <p><span class="method GET">GET</span><code>/api/v1/stores/{store_id}/invoices/{invoice_id}</code> — Invoice details &amp; payments</p>
-    <p><span class="method GET">GET</span><code>/api/v1/checkout/{invoice_id}</code> — Public checkout payload</p>
+    <p><span class="method GET">GET</span><code>/api/v1/checkout/{invoice_id}</code> — Public checkout payload (ecash + on-chain)</p>
+    <p><span class="method POST">POST</span><code>/api/v1/checkout/{invoice_id}/ecash</code> — Pay invoice instantly with a <code>scashA...</code> ecash bearer token</p>
     <p><span class="method GET">GET</span><code>/api/v1/checkout/{invoice_id}/events</code> — Public SSE real-time stream</p>
     <p><span class="method POST">POST</span><code>/api/v1/stores/{store_id}/webhooks</code> — Create HMAC-SHA256 webhook</p>
     <p><span class="method POST">POST</span><code>/mcp</code> — Streamable HTTP MCP JSON-RPC 2.0 server</p>

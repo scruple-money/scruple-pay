@@ -14,11 +14,17 @@ RUN npm run build
 # Stage 2: Build Rust backend release binary with cached dependency layer
 FROM rust:1-bookworm AS backend-builder
 
+# Ensure git and CA certificates are present for fetching pinned git dependencies
+# (e.g. `scruple-mint` crates pinned by commit rev in `backend/Cargo.toml`).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 
 # Cache dependency compilation using workspace manifests + minimal stubs
-# (`sqisign-rs 0.6.1` is pure Rust with `build = false`; `blake3` and bundled SQLite
-# compile with the C toolchain already included in `rust:1-bookworm`.)
+# (`sqisign-rs 0.6.1` and the pinned `scruple-mint` SIP-0002 crates are pure Rust;
+# `blake3` and bundled SQLite compile with the C toolchain already included in `rust:1-bookworm`.)
 COPY Cargo.toml Cargo.lock ./
 COPY backend/Cargo.toml backend/Cargo.toml
 RUN mkdir -p backend/src \

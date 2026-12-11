@@ -1,7 +1,7 @@
 <script lang="ts">
   import { api, ApiError } from '../lib/api';
   import { auth } from '../lib/auth.svelte';
-  import { formatRelativeTime, SCRUPLE_SYMBOL } from '../lib/format';
+  import { formatRelativeTime, invoiceMethodBadge, SCRUPLE_SYMBOL } from '../lib/format';
   import { router } from '../lib/router.svelte';
   import type { NodeStatus, StoreStats } from '../lib/types';
   import StatusBadge from '../components/StatusBadge.svelte';
@@ -14,29 +14,38 @@
   const store = $derived(auth.activeStore);
   const storeId = $derived(auth.activeStore?.id ?? null);
 
-  async function loadData(storeId: string) {
+  let loadSeq = 0;
+
+  async function loadData(id: string) {
+    const seq = ++loadSeq;
     loading = true;
     error = null;
     try {
       const [s, n] = await Promise.all([
-        api.getStoreStats(storeId),
+        api.getStoreStats(id),
         api.getNodeStatus().catch(() => null),
       ]);
+      if (seq !== loadSeq) return;
       stats = s;
       nodeStatus = n;
     } catch (err) {
+      if (seq !== loadSeq) return;
       error = err instanceof ApiError ? err.message : 'Failed to load store overview.';
     } finally {
-      loading = false;
+      if (seq === loadSeq) {
+        loading = false;
+      }
     }
   }
 
   $effect(() => {
     const id = storeId;
+    ++loadSeq;
+    stats = null;
+    error = null;
     if (id) {
       void loadData(id);
     } else {
-      stats = null;
       loading = false;
     }
   });
@@ -47,13 +56,22 @@
     if (nodeStatus.header_height <= 0) return 0;
     return Math.min(99, Math.round((nodeStatus.height / nodeStatus.header_height) * 100));
   });
+
+  const ecashActiveReady = $derived(Boolean(store?.ecash_enabled && stats?.ecash_ready));
+
+  const onchainReady = $derived.by(() => {
+    if (!store || !stats || !store.onchain_enabled) return false;
+    if (stats.pool.wallet_mode === 'address_pool') return stats.pool.available_addresses > 0;
+    if (stats.pool.wallet_mode === 'static_address') return Boolean(store.static_address);
+    return true;
+  });
 </script>
 
 <div class="stack">
   <div class="page-header">
     <div>
       <h1 class="page-title">{store ? store.name : 'Overview'}</h1>
-      <p class="page-subtitle">Real-time Scruple payment metrics, wallet health, and node sync status.</p>
+      <p class="page-subtitle">Real-time Ecash &amp; on-chain payment metrics, mint health, and Scruple node status.</p>
     </div>
     {#if store}
       <div class="row">
@@ -80,42 +98,107 @@
       <span class="muted">Loading store metrics…</span>
     </div>
   {:else if stats}
-    <!-- Low Address Pool Warning Banner -->
-    {#if stats.pool.wallet_mode === 'address_pool' && (stats.pool.low_pool_warning || stats.pool.available_addresses === 0)}
-      <div class="alert" class:alert-danger={stats.pool.available_addresses === 0} class:alert-warning={stats.pool.available_addresses > 0}>
+    <!-- No Payment Rail Ready Banner -->
+    {#if !ecashActiveReady && !onchainReady}
+      <div class="alert alert-danger">
         <div class="spacer">
-          <strong>
-            {stats.pool.available_addresses === 0
-              ? 'Watch-only address pool is empty — new invoices cannot be created'
-              : `Address pool running low (${stats.pool.available_addresses} remaining, threshold ${stats.pool.low_pool_threshold})`}
-          </strong>
+          <strong>No payment rail configured — connect an Ecash Mint or On-Chain Wallet</strong>
           <p class="text-xs" style="margin-top: 2px;">
-            Generate fresh receiving addresses on your offline Scruple wallet and import them into this store.
+            Connect a <span class="mono">scruple-mint</span> federation (recommended for instant checkout) or import watch-only Scruple addresses before creating invoices.
+          </p>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" onclick={() => router.navigate('/admin/wallet')}>
+          Connect Ecash Mint
+        </button>
+      </div>
+    {:else if store.ecash_enabled && !stats.ecash_ready}
+      <div class="alert alert-info">
+        <div class="spacer">
+          <strong>Connect an Ecash Mint to enable instant default checkouts</strong>
+          <p class="text-xs" style="margin-top: 2px;">
+            Ecash is enabled on this store, but no mint federation is connected yet. Invoices currently fall back to On-Chain XSL.
           </p>
         </div>
         <button type="button" class="btn btn-sm" onclick={() => router.navigate('/admin/wallet')}>
+          Connect Mint
+        </button>
+      </div>
+    {/if}
+
+    <!-- On-Chain Address Pool Notice (softened when ecash is ready!) -->
+    {#if store.onchain_enabled && stats.pool.wallet_mode === 'address_pool' && (stats.pool.low_pool_warning || stats.pool.available_addresses === 0) && (ecashActiveReady || stats.pool.available_addresses > 0)}
+      <div class="alert" class:alert-info={ecashActiveReady && stats.pool.available_addresses === 0} class:alert-warning={!ecashActiveReady || stats.pool.available_addresses > 0}>
+        <div class="spacer">
+          <strong>
+            {#if stats.pool.available_addresses === 0 && ecashActiveReady}
+              On-chain address pool is empty (Ecash invoices remain active)
+            {:else if stats.pool.available_addresses === 0}
+              Watch-only address pool is empty
+            {:else}
+              On-chain address pool running low ({stats.pool.available_addresses} remaining, threshold {stats.pool.low_pool_threshold})
+            {/if}
+          </strong>
+          <p class="text-xs" style="margin-top: 2px;">
+            {#if ecashActiveReady && stats.pool.available_addresses === 0}
+              Customers can still pay instantly via Ecash. Import watch-only Scruple addresses to also offer the On-Chain XSL rail on new invoices.
+            {:else}
+              Generate fresh receiving addresses on your offline Scruple wallet and import them into the On-Chain Wallet tab.
+            {/if}
+          </p>
+        </div>
+        <button type="button" class="btn btn-sm" onclick={() => router.navigate('/admin/wallet?tab=onchain')}>
           Import Addresses
         </button>
       </div>
     {/if}
 
-    <!-- Static address not configured warning -->
-    {#if stats.pool.wallet_mode === 'static_address' && !store.static_address}
-      <div class="alert alert-warning">
+    <!-- Static address not configured notice (softened when ecash is ready) -->
+    {#if store.onchain_enabled && stats.pool.wallet_mode === 'static_address' && !store.static_address && ecashActiveReady}
+      <div class="alert alert-info">
         <div class="spacer">
-          <strong>Static cold address is not configured</strong>
+          <strong>Static cold address is not configured (Ecash invoices remain active)</strong>
           <p class="text-xs" style="margin-top: 2px;">
-            Set a watch-only v1 or v2 multisig Scruple address before creating invoices.
+            Set a watch-only v1 or v2 multisig Scruple address in On-Chain Wallet to also accept on-chain payments.
           </p>
         </div>
-        <button type="button" class="btn btn-sm" onclick={() => router.navigate('/admin/wallet')}>
-          Configure Wallet
+        <button type="button" class="btn btn-sm" onclick={() => router.navigate('/admin/wallet?tab=onchain')}>
+          Configure On-Chain
         </button>
       </div>
     {/if}
 
     <!-- Key Metrics Grid -->
     <div class="metrics-grid">
+      <!-- Ecash Wallet Balance (Featured) -->
+      <div class="card metric-card metric-card-accent">
+        <div class="row" style="justify-content: space-between; margin-bottom: 6px;">
+          <div class="metric-label" style="margin: 0;">Ecash Balance</div>
+          {#if stats.ecash_ready}
+            <StatusBadge status="active" label={`${stats.ecash_mint_count} ${stats.ecash_mint_count === 1 ? 'mint' : 'mints'}`} />
+          {:else}
+            <StatusBadge status="pending" label="No mint" />
+          {/if}
+        </div>
+        <div class="metric-value tabular">
+          <span class="metric-symbol">{SCRUPLE_SYMBOL}</span>
+          {stats.ecash_balance_xsl}
+          <span class="metric-unit">XSL</span>
+        </div>
+        <div class="metric-meta text-xs muted row" style="justify-content: space-between;">
+          <span>{store.default_payment_method === 'ecash' ? 'Default rail · Instant' : 'Secondary rail · Instant'}</span>
+          <a
+            href="/admin/wallet"
+            onclick={(e) => {
+              e.preventDefault();
+              router.navigate('/admin/wallet');
+            }}
+          >
+            Manage →
+          </a>
+        </div>
+      </div>
+
+      <!-- Total Settled (with Ecash vs On-Chain breakdown) -->
       <div class="card metric-card">
         <div class="metric-label">Total Settled</div>
         <div class="metric-value tabular">
@@ -124,43 +207,22 @@
           <span class="metric-unit">XSL</span>
         </div>
         <div class="metric-meta text-xs muted tabular">
-          {stats.counts.settled} settled {stats.counts.settled === 1 ? 'invoice' : 'invoices'}
+          Ecash: <strong>{stats.settled_ecash_xsl}</strong> ({stats.settled_ecash_count}) · L1: <strong>{stats.settled_onchain_xsl}</strong> ({stats.settled_onchain_count})
         </div>
       </div>
 
+      <!-- Active Invoices -->
       <div class="card metric-card">
         <div class="metric-label">Active Invoices</div>
         <div class="metric-value tabular">
           {stats.counts.new + stats.counts.processing}
         </div>
         <div class="metric-meta text-xs muted tabular">
-          {stats.counts.processing} confirming · {stats.counts.new} awaiting payment
+          {stats.counts.processing} confirming · {stats.counts.new} awaiting · {stats.counts.settled} settled
         </div>
       </div>
 
-      <div class="card metric-card">
-        <div class="metric-label">Store Wallet</div>
-        {#if stats.pool.wallet_mode === 'address_pool'}
-          <div class="metric-value tabular" class:text-warn={stats.pool.low_pool_warning}>
-            {stats.pool.available_addresses}
-            <span class="metric-unit">ready</span>
-          </div>
-          <div class="metric-meta text-xs muted tabular">
-            Watch-only pool · {stats.pool.assigned_addresses} assigned
-          </div>
-        {:else if stats.pool.wallet_mode === 'hot_wallet'}
-          <div class="metric-value" style="font-size: 20px;">Hot Wallet</div>
-          <div class="metric-meta text-xs muted">
-            HD auto-derivation · 2FA sends
-          </div>
-        {:else}
-          <div class="metric-value" style="font-size: 20px;">Static Cold</div>
-          <div class="metric-meta text-xs muted">
-            {store.static_addr_version === 2 ? 'v2 Multisig Vault' : 'v1 Single-Sig'}
-          </div>
-        {/if}
-      </div>
-
+      <!-- On-Chain Wallet & Node -->
       <div class="card metric-card">
         <div class="row" style="justify-content: space-between; margin-bottom: 6px;">
           <div class="metric-label" style="margin: 0;">Scruple Node</div>
@@ -181,10 +243,15 @@
           {/if}
         </div>
         <div class="metric-meta text-xs muted tabular">
-          {#if nodeStatus?.connected}
-            {nodeStatus.network} · {nodeStatus.connected_peers} peers · {nodeStatus.mempool_len} mempool
+          {#if stats.pool.wallet_mode === 'address_pool'}
+            L1 pool: {stats.pool.available_addresses} free
+          {:else if stats.pool.wallet_mode === 'hot_wallet'}
+            L1: Hot Wallet
           {:else}
-            {nodeStatus?.last_error ?? 'Node unreachable'}
+            L1: Static Cold
+          {/if}
+          {#if nodeStatus?.connected}
+            · {nodeStatus.connected_peers} peers
           {/if}
         </div>
       </div>
@@ -233,6 +300,7 @@
                 <th>Invoice</th>
                 <th>Order / Description</th>
                 <th>Amount</th>
+                <th>Method</th>
                 <th>Status</th>
                 <th>Created</th>
                 <th></th>
@@ -240,6 +308,7 @@
             </thead>
             <tbody>
               {#each stats.recent_invoices as inv (inv.id)}
+                {@const mBadge = invoiceMethodBadge(inv)}
                 <tr
                   class="clickable"
                   onclick={() => router.navigate(`/admin/invoices/${inv.id}`)}
@@ -253,6 +322,9 @@
                   </td>
                   <td class="mono tabular" style="font-weight: 600;">
                     {inv.amount_xsl} XSL
+                  </td>
+                  <td>
+                    <span class={`badge ${mBadge.cls}`}>{mBadge.label}</span>
                   </td>
                   <td>
                     <StatusBadge status={inv.status} />
@@ -302,6 +374,11 @@
     padding: 18px 20px;
   }
 
+  .metric-card-accent {
+    border-color: var(--accent-border);
+    background: linear-gradient(180deg, var(--accent-soft) 0%, var(--surface) 48%);
+  }
+
   .metric-label {
     font-size: 12px;
     font-weight: 600;
@@ -333,9 +410,5 @@
 
   .metric-meta {
     margin-top: 6px;
-  }
-
-  .text-warn {
-    color: var(--warning);
   }
 </style>
