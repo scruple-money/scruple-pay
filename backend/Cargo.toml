@@ -22,7 +22,7 @@ hex = "0.4"
 hmac = "0.12"
 password-hash = { version = "0.5", features = ["std"] }
 rand = "0.8"
-rand_chacha = "0.3"
+rand_chacha = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 scruple-cash-core = { git = "https://github.com/scruple-money/scruple-mint.git", rev = "9833026ede8fb1286cd94a2a4328a334c9170764" }
 scruple-cash-wallet = { git = "https://github.com/scruple-money/scruple-mint.git", rev = "9833026ede8fb1286cd94a2a4328a334c9170764" }
