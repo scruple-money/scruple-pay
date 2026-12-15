@@ -1937,8 +1937,8 @@ dependencies = [
  "rand_chacha",
  "serde",
  "serde_json",
- "sqisign-rs",
- "sqisign-verify",
+ "sqisign-rs 0.6.1",
+ "sqisign-verify 0.6.1",
  "thiserror",
  "zeroize",
 ]
@@ -2054,7 +2054,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2",
- "sqisign-rs",
+ "sqisign-rs 0.7.0",
  "sqlx",
  "subtle",
  "tempfile",
@@ -2247,7 +2247,22 @@ dependencies = [
  "rand_core 0.6.4",
  "sha3",
  "signature",
- "sqisign-verify",
+ "sqisign-verify 0.6.1",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "sqisign-rs"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "afe2fbe817e765a2bd9d5eafd020a23374c1db6886f68d440eef3ad73c9db32d"
+dependencies = [
+ "hybrid-array",
+ "rand_core 0.6.4",
+ "sha3",
+ "signature",
+ "sqisign-verify 0.7.0",
  "subtle",
  "zeroize",
 ]
@@ -2257,6 +2272,20 @@ name = "sqisign-verify"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "83c878f84d15b6219a3022b8671a9763e4b8ec900ad83bb69935caac5184a95b"
+dependencies = [
+ "hybrid-array",
+ "sha3",
+ "signature",
+ "subtle",
+ "typenum",
+ "zeroize",
+]
+
+[[package]]
+name = "sqisign-verify"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e06fd99f6ae79baafe34f4b343c79e5e2cbff43aaa28760bf6e6f69128b00ce"
 dependencies = [
  "hybrid-array",
  "sha3",
