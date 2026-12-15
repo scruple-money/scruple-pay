@@ -3,7 +3,7 @@
 
 use chrono::Utc;
 use data_encoding::BASE32_NOPAD;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use rand::RngCore;
 use sha1::Sha1;
 use zeroize::Zeroizing;

@@ -1,7 +1,6 @@
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{anyhow, bail, Context, Result};
-use argon2::password_hash::SaltString;
 use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -19,9 +18,9 @@ pub fn encrypt_secret(master_key: &[u8; 32], plaintext: &str) -> Result<String> 
         Aes256Gcm::new_from_slice(master_key).map_err(|_| anyhow!("invalid AES-256-GCM key"))?;
     let mut nonce_bytes = [0u8; 12];
     rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    let nonce = Nonce::from(nonce_bytes);
     let ciphertext = cipher
-        .encrypt(nonce, plaintext.as_bytes())
+        .encrypt(&nonce, plaintext.as_bytes())
         .map_err(|_| anyhow!("AES-256-GCM encryption failed"))?;
 
     let mut combined = Vec::with_capacity(12 + ciphertext.len());
@@ -48,8 +47,9 @@ pub fn decrypt_secret(master_key: &[u8; 32], encoded: &str) -> Result<String> {
     let (nonce_bytes, ciphertext) = combined.split_at(12);
     let cipher =
         Aes256Gcm::new_from_slice(master_key).map_err(|_| anyhow!("invalid AES-256-GCM key"))?;
-    let nonce = Nonce::from_slice(nonce_bytes);
-    let plaintext = cipher.decrypt(nonce, ciphertext).map_err(|_| {
+    let nonce =
+        Nonce::try_from(nonce_bytes).map_err(|_| anyhow!("invalid AES-256-GCM nonce length"))?;
+    let plaintext = cipher.decrypt(&nonce, ciphertext).map_err(|_| {
         anyhow!("AES-256-GCM decryption failed (wrong master key or tampered data)")
     })?;
     String::from_utf8(plaintext).context("decrypted secret is not valid UTF-8")
@@ -60,9 +60,8 @@ pub fn hash_password(password: &str) -> Result<String> {
     let params =
         Params::new(19_456, 2, 1, None).map_err(|e| anyhow!("invalid Argon2id params: {e}"))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let salt = SaltString::generate(&mut rand::rngs::OsRng);
     let hash = argon2
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .map_err(|e| anyhow!("Argon2id hashing failed: {e}"))?;
     Ok(hash.to_string())
 }
