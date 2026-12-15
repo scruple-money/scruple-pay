@@ -69,8 +69,8 @@ mod tests {
         let db_url = format!("sqlite://{}", db_path.display());
 
         // Step 1: Simulate an existing production database previously migrated ONLY through 0001.
-        let migrator = sqlx::migrate!("./migrations");
-        let m1 = migrator
+        static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+        let m1 = MIGRATOR
             .iter()
             .find(|m| m.version == 1)
             .expect("migration 1 exists");
@@ -241,9 +241,9 @@ mod tests {
         let db_path = dir.path().join("upgrade_0003.db");
         let db_url = format!("sqlite://{}", db_path.display());
 
-        let migrator = sqlx::migrate!("./migrations");
-        let m1 = migrator.iter().find(|m| m.version == 1).unwrap();
-        let m2 = migrator.iter().find(|m| m.version == 2).unwrap();
+        static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+        let m1 = MIGRATOR.iter().find(|m| m.version == 1).unwrap();
+        let m2 = MIGRATOR.iter().find(|m| m.version == 2).unwrap();
 
         {
             let opts = SqliteConnectOptions::from_str(&db_url)
